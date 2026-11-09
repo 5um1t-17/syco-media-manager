@@ -28,7 +28,23 @@ if not BOT_TOKEN:
 if not ADMIN_USER_IDS:
     raise RuntimeError("Set ADMIN_USER_IDS to at least one Telegram user ID")
 
-DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+try:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    # Confirm the directory is writable before opening SQLite. On Render, a
+    # persistent disk is only writable when it is attached to the service.
+    probe_path = DB_PATH.parent / ".write_check"
+    probe_path.touch(exist_ok=True)
+    probe_path.unlink(missing_ok=True)
+except OSError as exc:
+    fallback_path = Path(__file__).resolve().parent / "bot_data.sqlite3"
+    print(
+        f"WARNING: cannot write DATA_FILE directory {DB_PATH.parent} ({exc}); "
+        f"using {fallback_path}. Caption changes may be lost when this service restarts. "
+        "Attach a writable Render disk mounted at /var/data to keep them.",
+        flush=True,
+    )
+    DB_PATH = fallback_path
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 db_lock = threading.RLock()
 
 
