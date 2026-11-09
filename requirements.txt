@@ -1,1 +1,2 @@
 pyTelegramBotAPI==4.37.1
+pymongo==4.19.0

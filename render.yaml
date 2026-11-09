@@ -4,12 +4,10 @@ services:
     runtime: python
     buildCommand: pip install -r requirements.txt
     startCommand: python bot.py
-    disk:
-      name: bot-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: ADMIN_USER_IDS
+        sync: false
+      - key: MONGODB_URI
         sync: false

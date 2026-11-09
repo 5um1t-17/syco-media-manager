@@ -2,12 +2,12 @@
 
 import os
 import html
-import sqlite3
 import threading
 import time
-from pathlib import Path
 
 import telebot
+from telebot import apihelper
+from pymongo import MongoClient
 
 import group_media_caption
 
@@ -22,64 +22,43 @@ def _env_admin_ids():
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_USER_IDS = _env_admin_ids()
-DB_PATH = Path(os.getenv("DATA_FILE", "/var/data/bot_data.sqlite3"))
+MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
+MONGODB_DATABASE = os.getenv("MONGODB_DATABASE", "caption_spoiler_bot").strip()
 if not BOT_TOKEN:
     raise RuntimeError("Set TELEGRAM_BOT_TOKEN in the Render environment")
 if not ADMIN_USER_IDS:
     raise RuntimeError("Set ADMIN_USER_IDS to at least one Telegram user ID")
+if not MONGODB_URI:
+    raise RuntimeError("Set MONGODB_URI in the Render environment")
+if not MONGODB_DATABASE:
+    raise RuntimeError("MONGODB_DATABASE cannot be empty")
 
-try:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    # Confirm the directory is writable before opening SQLite. On Render, a
-    # persistent disk is only writable when it is attached to the service.
-    probe_path = DB_PATH.parent / ".write_check"
-    probe_path.touch(exist_ok=True)
-    probe_path.unlink(missing_ok=True)
-except OSError as exc:
-    fallback_path = Path(__file__).resolve().parent / "bot_data.sqlite3"
-    print(
-        f"WARNING: cannot write DATA_FILE directory {DB_PATH.parent} ({exc}); "
-        f"using {fallback_path}. Caption changes may be lost when this service restarts. "
-        "Attach a writable Render disk mounted at /var/data to keep them.",
-        flush=True,
-    )
-    DB_PATH = fallback_path
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=10000)
+settings_collection = mongo_client[MONGODB_DATABASE]["settings"]
+mongo_client.admin.command("ping")
+print(f"Connected to MongoDB database '{MONGODB_DATABASE}'", flush=True)
 db_lock = threading.RLock()
 
 
-def _connect():
-    connection = sqlite3.connect(DB_PATH, timeout=30)
-    connection.execute("PRAGMA journal_mode=WAL")
-    return connection
-
-
-with _connect() as connection:
-    connection.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-    initial_caption = os.getenv("INITIAL_MEDIA_CAPTION", "").strip()
-    if initial_caption:
-        connection.execute(
-            "INSERT OR IGNORE INTO settings (key, value) VALUES ('media_caption', ?)",
-            (initial_caption,),
-        )
-
-
 def get_caption():
-    with db_lock, _connect() as connection:
-        row = connection.execute("SELECT value FROM settings WHERE key='media_caption'").fetchone()
-    return row[0] if row else ""
+    with db_lock:
+        setting = settings_collection.find_one({"_id": "media_caption"})
+    return setting["value"] if setting else ""
 
 
 def set_caption(caption):
-    with db_lock, _connect() as connection:
-        connection.execute(
-            "INSERT INTO settings (key, value) VALUES ('media_caption', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (caption,),
+    with db_lock:
+        settings_collection.update_one(
+            {"_id": "media_caption"},
+            {"$set": {"value": caption}},
+            upsert=True,
         )
 
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
+# Keep the HTTP read timeout longer than Telegram's long-poll timeout. If they
+# are equal, normal network jitter can turn an empty long poll into a timeout.
+apihelper.READ_TIMEOUT = int(os.getenv("TELEGRAM_READ_TIMEOUT", "60"))
 
 
 def _is_configured_admin(message):
@@ -172,4 +151,11 @@ group_media_caption.register_handlers()
 
 if __name__ == "__main__":
     print("Telegram caption bot starting", flush=True)
-    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
+        except Exception as exc:
+            # skip_pending performs a Telegram request before infinity_polling
+            # enters its own recovery loop, so retry it here on transient errors.
+            print(f"Telegram polling startup/request failed: {exc}; retrying in 5 seconds", flush=True)
+            time.sleep(5)
