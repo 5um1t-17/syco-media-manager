@@ -1,0 +1,17 @@
+services:
+  - type: worker
+    name: telegram-caption-spoiler-bot
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    disk:
+      name: bot-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: ADMIN_USER_IDS
+        sync: false
+      - key: INITIAL_MEDIA_CAPTION
+        sync: false
