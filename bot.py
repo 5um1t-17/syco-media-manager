@@ -76,7 +76,12 @@ def delete_caption():
         settings_collection.delete_one({"_id": "media_caption"})
 
 
-def get_protected_content():
+def get_protected_content(chat_id=None):
+    if chat_id is not None:
+        with db_lock:
+            setting = settings_collection.find_one({"_id": f"protected_content:{chat_id}"})
+        if setting:
+            return bool(setting["value"])
     with db_lock:
         setting = settings_collection.find_one({"_id": "protected_content"})
     return bool(setting["value"]) if setting else True
@@ -89,6 +94,25 @@ def set_protected_content(enabled):
             {"$set": {"value": bool(enabled)}},
             upsert=True,
         )
+
+
+def set_group_protected_content(chat_id, enabled):
+    with db_lock:
+        settings_collection.update_one(
+            {"_id": f"protected_content:{chat_id}"},
+            {"$set": {"chat_id": int(chat_id), "value": bool(enabled)}},
+            upsert=True,
+        )
+
+
+def reset_group_protected_content(chat_id):
+    with db_lock:
+        settings_collection.delete_one({"_id": f"protected_content:{chat_id}"})
+
+
+def has_group_protection_override(chat_id):
+    with db_lock:
+        return settings_collection.find_one({"_id": f"protected_content:{chat_id}"}, {"_id": 1}) is not None
 
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
@@ -181,7 +205,8 @@ def admin_help(message):
         message.chat.id,
         "yo, caption bot is locked in 🎬\n\n"
         "I add your saved caption to group and channel admin media.\n"
-        "Tap <b>Set cap</b> to update it or <b>Delete cap</b> to clear it. Protected content starts ON.",
+        "Tap <b>Set cap</b> to update it or <b>Delete cap</b> to clear it. Protected content starts ON.\n"
+        "In a group, admins can use /protection on, /protection off, or /protection reset.",
         reply_markup=_main_menu(),
     )
 
@@ -224,8 +249,13 @@ def handle_caption_button(call):
         enabled = not get_protected_content()
         set_protected_content(enabled)
         bot.answer_callback_query(call.id, f"Protected content {'ON' if enabled else 'OFF'}")
-        status = "ON 🔒 (forwarding and saving restricted)" if enabled else "OFF 🔓"
-        bot.send_message(message.chat.id, f"Protected content is now {status}.", reply_markup=_main_menu())
+        status = "ON 🔒" if enabled else "OFF 🔓"
+        bot.send_message(
+            message.chat.id,
+            f"Protected content is now {status}. This setting applies to new reposts only; "
+            "existing posts keep the protection they had when sent.",
+            reply_markup=_main_menu(),
+        )
 
 
 @bot.message_handler(commands=["setmediacaption"], func=_admin_private)
@@ -286,6 +316,43 @@ def save_next_message_as_caption(message):
 )
 def reject_unauthorized_private_access(message):
     bot.reply_to(message, f"🚫 Not authorized. Contact the admin: {html.escape(CONTACT)}")
+
+
+@bot.message_handler(commands=["protection"], func=lambda message: bool(message.chat and message.chat.type in ("group", "supergroup")))
+def configure_group_protection(message):
+    if not group_media_caption._is_group_admin_media_sender(message):
+        bot.reply_to(message, "Only a group admin can change this group's protection setting.")
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    action = parts[1].strip().lower() if len(parts) > 1 else ""
+    chat_id = message.chat.id
+    if action in ("on", "off"):
+        enabled = action == "on"
+        set_group_protected_content(chat_id, enabled)
+        status = "ON 🔒" if enabled else "OFF 🔓"
+        bot.reply_to(
+            message,
+            f"Protected content for this group is now {status}. This applies to new reposts only; existing posts keep their original setting.",
+        )
+        return
+    if action == "reset":
+        reset_group_protected_content(chat_id)
+        status = "ON 🔒" if get_protected_content(chat_id) else "OFF 🔓"
+        bot.reply_to(message, f"This group now follows the default setting: protected content {status}.")
+        return
+    if action:
+        bot.reply_to(message, "Use /protection on, /protection off, or /protection reset.")
+        return
+
+    enabled = get_protected_content(chat_id)
+    source = "group-specific setting" if has_group_protection_override(chat_id) else "global default"
+    status = "ON 🔒" if enabled else "OFF 🔓"
+    bot.reply_to(
+        message,
+        f"Protected content for this group: {status} ({source}).\n"
+        "Use /protection on or /protection off to change it, or /protection reset to use the global default.",
+    )
 
 
 def _schedule_delete(chat_id, message_id, delay):

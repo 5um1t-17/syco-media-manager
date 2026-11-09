@@ -264,7 +264,7 @@ def _repost_group_media(messages):
                 print(f"[group-media-caption] skipped chat={chat_id} message={message.message_id}: unsupported media type")
                 return
             kwargs = {"caption": caption_html, "parse_mode": "HTML"}
-            kwargs['protect_content'] = bool(protected_content_getter())
+            kwargs['protect_content'] = bool(protected_content_getter(chat_id))
             # Telegram supports the native spoiler overlay for visual media.
             # Documents, audio, and voice messages have no Bot API spoiler flag.
             if kind in ('photo', 'video', 'animation'):
@@ -309,7 +309,7 @@ def _repost_group_media(messages):
                     media = InputMediaDocument(file_id, caption=caption, parse_mode='HTML')
                 media_items.append(media)
             kwargs = {}
-            kwargs['protect_content'] = bool(protected_content_getter())
+            kwargs['protect_content'] = bool(protected_content_getter(chat_id))
             thread_id = getattr(messages[0], 'message_thread_id', None)
             if thread_id is not None:
                 kwargs['message_thread_id'] = thread_id
