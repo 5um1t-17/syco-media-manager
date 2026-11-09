@@ -77,5 +77,10 @@ if not bot.bot.set_webhook(
 ):
     raise RuntimeError("Telegram rejected webhook setup; check the bot token and public Render URL")
 print(f"Telegram webhook configured at {webhook_url}", flush=True)
+try:
+    bot.configure_command_menus()
+    print("Private and group command menus configured", flush=True)
+except Exception as exc:
+    print(f"Could not configure Telegram command menus: {exc}", flush=True)
 print(f"Health endpoint listening on 0.0.0.0:{port}", flush=True)
 server.serve_forever()

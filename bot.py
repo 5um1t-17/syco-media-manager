@@ -180,8 +180,6 @@ def _main_menu():
         telebot.types.InlineKeyboardButton("✍️ Set cap", callback_data="caption:set"),
         telebot.types.InlineKeyboardButton("🗑 Delete cap", callback_data="caption:delete"),
     )
-    label = "🔒 Protected: ON" if get_protected_content() else "🔓 Protected: OFF"
-    markup.add(telebot.types.InlineKeyboardButton(label, callback_data="caption:protect"))
     return markup
 
 
@@ -211,7 +209,7 @@ def admin_help(message):
     )
 
 
-@bot.callback_query_handler(func=lambda call: call.data in ("caption:set", "caption:delete", "caption:cancel", "caption:protect"))
+@bot.callback_query_handler(func=lambda call: call.data in ("caption:set", "caption:delete", "caption:cancel"))
 def handle_caption_button(call):
     user = getattr(call, "from_user", None)
     message = getattr(call, "message", None)
@@ -241,24 +239,13 @@ def handle_caption_button(call):
         bot.delete_state(user.id, message.chat.id)
         bot.answer_callback_query(call.id, "Caption deleted")
         bot.send_message(message.chat.id, "Caption deleted 🧹", reply_markup=_main_menu())
-    elif call.data == "caption:cancel":
+    else:
         bot.delete_state(user.id, message.chat.id)
         bot.answer_callback_query(call.id, "Cancelled")
         bot.send_message(message.chat.id, "All good, cancelled.", reply_markup=_main_menu())
-    else:
-        enabled = not get_protected_content()
-        set_protected_content(enabled)
-        bot.answer_callback_query(call.id, f"Protected content {'ON' if enabled else 'OFF'}")
-        status = "ON 🔒" if enabled else "OFF 🔓"
-        bot.send_message(
-            message.chat.id,
-            f"Protected content is now {status}. This setting applies to new reposts only; "
-            "existing posts keep the protection they had when sent.",
-            reply_markup=_main_menu(),
-        )
 
 
-@bot.message_handler(commands=["setmediacaption"], func=_admin_private)
+@bot.message_handler(commands=["setmediacaption", "setcap"], func=_admin_private)
 def begin_caption_update(message):
     parts = (message.text or "").split(maxsplit=1)
     if len(parts) > 1:
@@ -283,6 +270,12 @@ def begin_caption_update(message):
 def show_caption(message):
     caption = get_caption()
     bot.reply_to(message, caption or "No media caption is set.", reply_markup=_main_menu())
+
+
+@bot.message_handler(commands=["deletecap"], func=_admin_private)
+def delete_caption_command(message):
+    delete_caption()
+    bot.reply_to(message, "Caption deleted 🧹", reply_markup=_main_menu())
 
 
 @bot.message_handler(commands=["cancel"], func=_admin_private)
@@ -318,41 +311,84 @@ def reject_unauthorized_private_access(message):
     bot.reply_to(message, f"🚫 Not authorized. Contact the admin: {html.escape(CONTACT)}")
 
 
-@bot.message_handler(commands=["protection"], func=lambda message: bool(message.chat and message.chat.type in ("group", "supergroup")))
+def _reply_group_protection(message, text, vanish=False):
+    response = bot.reply_to(message, text)
+    if vanish:
+        for target_id in (getattr(message, "message_id", None), getattr(response, "message_id", None)):
+            if target_id is None:
+                continue
+            timer = threading.Timer(7, _delete_group_message, args=(message.chat.id, target_id))
+            timer.daemon = True
+            timer.start()
+    return response
+
+
+def _delete_group_message(chat_id, message_id):
+    try:
+        bot.delete_message(chat_id, message_id)
+    except Exception as exc:
+        print(f"[group-protection] couldn't delete temporary message chat={chat_id} message={message_id}: {exc}", flush=True)
+
+
+@bot.message_handler(
+    commands=["protection", "protection_on", "protection_off"],
+    func=lambda message: bool(message.chat and message.chat.type in ("group", "supergroup")),
+)
 def configure_group_protection(message):
     if not group_media_caption._is_group_admin_media_sender(message):
-        bot.reply_to(message, "Only a group admin can change this group's protection setting.")
+        _reply_group_protection(message, "Only a group admin can change this group's protection setting.")
         return
 
     parts = (message.text or "").split(maxsplit=1)
-    action = parts[1].strip().lower() if len(parts) > 1 else ""
+    command = parts[0].split("@", 1)[0].lstrip("/").lower() if parts else "protection"
+    if command == "protection_on":
+        action = "on"
+    elif command == "protection_off":
+        action = "off"
+    else:
+        action = parts[1].strip().lower() if len(parts) > 1 else ""
     chat_id = message.chat.id
     if action in ("on", "off"):
         enabled = action == "on"
         set_group_protected_content(chat_id, enabled)
         status = "ON 🔒" if enabled else "OFF 🔓"
-        bot.reply_to(
+        _reply_group_protection(
             message,
             f"Protected content for this group is now {status}. This applies to new reposts only; existing posts keep their original setting.",
+            vanish=True,
         )
         return
     if action == "reset":
         reset_group_protected_content(chat_id)
         status = "ON 🔒" if get_protected_content(chat_id) else "OFF 🔓"
-        bot.reply_to(message, f"This group now follows the default setting: protected content {status}.")
+        _reply_group_protection(message, f"This group now follows the default setting: protected content {status}.")
         return
     if action:
-        bot.reply_to(message, "Use /protection on, /protection off, or /protection reset.")
+        _reply_group_protection(message, "Use /protection_on, /protection_off, or /protection reset.")
         return
 
     enabled = get_protected_content(chat_id)
     source = "group-specific setting" if has_group_protection_override(chat_id) else "global default"
     status = "ON 🔒" if enabled else "OFF 🔓"
-    bot.reply_to(
+    _reply_group_protection(
         message,
         f"Protected content for this group: {status} ({source}).\n"
-        "Use /protection on or /protection off to change it, or /protection reset to use the global default.",
+        "Use /protection_on or /protection_off to change it, or /protection reset to use the global default.",
     )
+
+
+def configure_command_menus():
+    private_commands = [
+        telebot.types.BotCommand("start", "Open the caption bot menu"),
+        telebot.types.BotCommand("setcap", "Set the media caption"),
+        telebot.types.BotCommand("deletecap", "Delete the saved caption"),
+    ]
+    group_commands = [
+        telebot.types.BotCommand("protection_on", "Protect new reposts in this group"),
+        telebot.types.BotCommand("protection_off", "Allow forwarding of new reposts in this group"),
+    ]
+    bot.set_my_commands(private_commands, scope=telebot.types.BotCommandScopeAllPrivateChats())
+    bot.set_my_commands(group_commands, scope=telebot.types.BotCommandScopeAllGroupChats())
 
 
 def _schedule_delete(chat_id, message_id, delay):
