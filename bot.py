@@ -45,7 +45,22 @@ db_lock = threading.RLock()
 def get_caption():
     with db_lock:
         setting = settings_collection.find_one({"_id": "media_caption"})
-    return setting["value"] if setting else ""
+    if not setting:
+        return ""
+    caption = setting["value"]
+    # Earlier builds HTML-escaped the admin's caption before saving it. Restore
+    # recognized Telegram tags from those saved values so they render as rich
+    # text instead of showing strings like &lt;b&gt; literally.
+    tag_pattern = re.compile(
+        r"&lt;(/?)(b|strong|i|em|u|ins|s|strike|del|code|pre|a|tg-spoiler|span)\b(.*?)&gt;",
+        re.IGNORECASE | re.DOTALL,
+    )
+
+    def restore_tag(match):
+        attributes = match.group(3).replace("&quot;", '"').replace("&#x27;", "'")
+        return f"<{match.group(1)}{match.group(2)}{attributes}>"
+
+    return tag_pattern.sub(restore_tag, caption)
 
 
 def set_caption(caption):
