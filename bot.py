@@ -4,7 +4,6 @@ import os
 import html
 import re
 import threading
-import time
 
 import telebot
 from telebot import apihelper
@@ -96,6 +95,51 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 # Keep the HTTP read timeout longer than Telegram's long-poll timeout. If they
 # are equal, normal network jitter can turn an empty long poll into a timeout.
 apihelper.READ_TIMEOUT = int(os.getenv("TELEGRAM_READ_TIMEOUT", "60"))
+_private_reply_lock = threading.RLock()
+_latest_private_reply = {}
+_unwrapped_send_message = bot.send_message
+
+
+def _tracked_send_message(chat_id, text, *args, **kwargs):
+    try:
+        is_private_chat = int(chat_id) > 0
+    except (TypeError, ValueError):
+        is_private_chat = False
+    if is_private_chat:
+        with _private_reply_lock:
+            previous_id = _latest_private_reply.pop(int(chat_id), None)
+        if previous_id is not None:
+            try:
+                bot.delete_message(int(chat_id), previous_id)
+            except Exception as exc:
+                print(f"[private-chat] couldn't remove previous bot reply chat={chat_id}: {exc}", flush=True)
+    sent = _unwrapped_send_message(chat_id, text, *args, **kwargs)
+    if is_private_chat and getattr(sent, "message_id", None) is not None:
+        with _private_reply_lock:
+            _latest_private_reply[int(chat_id)] = sent.message_id
+    return sent
+
+
+bot.send_message = _tracked_send_message
+
+
+def clear_previous_private_reply(update):
+    """Remove the latest bot DM when the user starts another interaction."""
+    incoming = getattr(update, "message", None) or getattr(update, "edited_message", None)
+    if incoming is None:
+        callback = getattr(update, "callback_query", None)
+        incoming = getattr(callback, "message", None) if callback else None
+    chat = getattr(incoming, "chat", None)
+    if not chat or getattr(chat, "type", None) != "private":
+        return
+    chat_id = chat.id
+    with _private_reply_lock:
+        previous_id = _latest_private_reply.pop(chat_id, None)
+    if previous_id is not None:
+        try:
+            bot.delete_message(chat_id, previous_id)
+        except Exception as exc:
+            print(f"[private-chat] couldn't remove previous bot reply chat={chat_id}: {exc}", flush=True)
 
 
 def _is_configured_admin(message):
@@ -258,18 +302,6 @@ group_media_caption.configure(
     get_protected_content=get_protected_content,
 )
 group_media_caption.register_handlers()
-
-
-def run_polling():
-    print("Telegram caption bot starting", flush=True)
-    while True:
-        try:
-            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
-        except Exception as exc:
-            # skip_pending performs a Telegram request before infinity_polling
-            # enters its own recovery loop, so retry it here on transient errors.
-            print(f"Telegram polling startup/request failed: {exc}; retrying in 5 seconds", flush=True)
-            time.sleep(5)
 
 
 if __name__ == "__main__":

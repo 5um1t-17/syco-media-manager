@@ -1,4 +1,4 @@
-"""HTTP health endpoint for running the polling bot as a Render Web Service."""
+"""HTTP health and Telegram webhook endpoints for the Render bot service."""
 
 import os
 import json
@@ -50,6 +50,7 @@ class HealthHandler(BaseHTTPRequestHandler):
                 return
             update_data = json.loads(self.rfile.read(content_length))
             update = types.Update.de_json(update_data)
+            bot.clear_previous_private_reply(update)
             bot.bot.process_new_updates([update])
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
             print(f"Invalid Telegram webhook update: {exc}", flush=True)

@@ -1,8 +1,10 @@
 """Group media caption enforcement and ordered reposting."""
 
 import time
+import random
+from queue import Queue, Empty
 from html.parser import HTMLParser
-from threading import RLock, Thread, Timer
+from threading import Lock, RLock, Thread, Timer
 
 import telebot
 from telebot.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
@@ -18,6 +20,12 @@ _group_media_repost_queue_lock = RLock()
 _group_admin_status_cache = {}
 _group_admin_status_lock = RLock()
 _bot_delete_permission_cache = {}
+_reaction_queues = {}
+_reaction_queues_lock = Lock()
+_last_reaction_by_chat = {}
+_last_reaction_lock = Lock()
+REACTION_EMOJIS = ('🔥', '⚡', '💋', '❤‍🔥')
+REACTION_INTERVAL_SECONDS = 1.1
 
 bot = None
 GROUP_ANONYMOUS_BOT_ID = 1087968824
@@ -132,10 +140,53 @@ def _caption_already_present(messages, saved_caption):
         for message in messages
     )
 
-def _keep_replacement_message(chat_id, message):
+def _reaction_worker(chat_id, reaction_queue):
+    while True:
+        try:
+            message_id = reaction_queue.get(timeout=5)
+        except Empty:
+            with _reaction_queues_lock:
+                if reaction_queue.empty():
+                    _reaction_queues.pop(chat_id, None)
+                    return
+            continue
+
+        try:
+            with _last_reaction_lock:
+                previous = _last_reaction_by_chat.get(chat_id)
+                choices = [emoji for emoji in REACTION_EMOJIS if emoji != previous]
+                emoji = random.choice(choices or list(REACTION_EMOJIS))
+                _last_reaction_by_chat[chat_id] = emoji
+            bot.set_message_reaction(
+                chat_id,
+                message_id,
+                reaction=[telebot.types.ReactionTypeEmoji(emoji)],
+                is_big=False,
+            )
+            print(f"[group-media-caption] reacted chat={chat_id} message={message_id} emoji={emoji}", flush=True)
+        except Exception as error:
+            print(f"[group-media-caption] couldn't react chat={chat_id} message={message_id}: {error}", flush=True)
+        finally:
+            reaction_queue.task_done()
+        time.sleep(REACTION_INTERVAL_SECONDS)
+
+
+def _queue_replacement_reaction(chat_id, message_id):
+    with _reaction_queues_lock:
+        reaction_queue = _reaction_queues.get(chat_id)
+        if reaction_queue is None:
+            reaction_queue = Queue()
+            _reaction_queues[chat_id] = reaction_queue
+            Thread(target=_reaction_worker, args=(chat_id, reaction_queue), daemon=True).start()
+        reaction_queue.put(message_id)
+
+
+def _keep_replacement_message(chat_id, message, react=True):
     message_id = getattr(message, 'message_id', None)
     if message_id is not None:
         schedule_delete_fn(chat_id, message_id, None)
+        if react:
+            _queue_replacement_reaction(chat_id, message_id)
 
 def _bot_can_delete_group_messages(chat_id):
     now = time.monotonic()
@@ -263,8 +314,10 @@ def _repost_group_media(messages):
             if thread_id is not None:
                 kwargs['message_thread_id'] = thread_id
             replacements = bot.send_media_group(chat_id, media_items, **kwargs)
-            for replacement in replacements or []:
-                _keep_replacement_message(chat_id, replacement)
+            for index, replacement in enumerate(replacements or []):
+                # Telegram treats an album as one reaction target; react only
+                # to its first replacement message.
+                _keep_replacement_message(chat_id, replacement, react=(index == 0))
 
         # Delete the source only after Telegram confirms the replacement was sent.
         for message in messages:
