@@ -9,5 +9,7 @@ services:
         sync: false
       - key: ADMIN_USER_IDS
         sync: false
+      - key: CONTACT
+        value: "@sxit4n"
       - key: MONGODB_URI
         sync: false

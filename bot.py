@@ -2,6 +2,7 @@
 
 import os
 import html
+import re
 import threading
 import time
 
@@ -24,6 +25,7 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 ADMIN_USER_IDS = _env_admin_ids()
 MONGODB_URI = os.getenv("MONGODB_URI", "").strip()
 MONGODB_DATABASE = os.getenv("MONGODB_DATABASE", "caption_spoiler_bot").strip()
+CONTACT = os.getenv("CONTACT", "@sxit4n").strip()
 if not BOT_TOKEN:
     raise RuntimeError("Set TELEGRAM_BOT_TOKEN in the Render environment")
 if not ADMIN_USER_IDS:
@@ -55,6 +57,26 @@ def set_caption(caption):
         )
 
 
+def delete_caption():
+    with db_lock:
+        settings_collection.delete_one({"_id": "media_caption"})
+
+
+def get_protected_content():
+    with db_lock:
+        setting = settings_collection.find_one({"_id": "protected_content"})
+    return bool(setting["value"]) if setting else True
+
+
+def set_protected_content(enabled):
+    with db_lock:
+        settings_collection.update_one(
+            {"_id": "protected_content"},
+            {"$set": {"value": bool(enabled)}},
+            upsert=True,
+        )
+
+
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 # Keep the HTTP read timeout longer than Telegram's long-poll timeout. If they
 # are equal, normal network jitter can turn an empty long poll into a timeout.
@@ -69,15 +91,82 @@ def _admin_private(message):
     return message.chat.type == "private" and _is_configured_admin(message)
 
 
+def _main_menu():
+    markup = telebot.types.InlineKeyboardMarkup()
+    markup.row(
+        telebot.types.InlineKeyboardButton("✍️ Set cap", callback_data="caption:set"),
+        telebot.types.InlineKeyboardButton("🗑 Delete cap", callback_data="caption:delete"),
+    )
+    label = "🔒 Protected: ON" if get_protected_content() else "🔓 Protected: OFF"
+    markup.add(telebot.types.InlineKeyboardButton(label, callback_data="caption:protect"))
+    return markup
+
+
+def _cancel_menu():
+    markup = telebot.types.InlineKeyboardMarkup()
+    markup.add(telebot.types.InlineKeyboardButton("Cancel", callback_data="caption:cancel"))
+    return markup
+
+
+def _caption_markup(text, entities=None):
+    # Prefer Telegram's formatting entities, and also accept explicitly typed
+    # Telegram HTML tags in the caption text.
+    if re.search(r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|a|tg-spoiler|span)\b", text or "", re.IGNORECASE):
+        return text
+    return telebot.formatting.apply_html_entities(text or "", entities or None)
+
+
 @bot.message_handler(commands=["start", "help"], func=_admin_private)
 def admin_help(message):
-    bot.reply_to(
-        message,
-        "I add the saved caption to media posted by group admins.\n\n"
-        "Send /setmediacaption followed by the caption, or send /setmediacaption "
-        "alone and then send the caption in your next private message.\n"
-        "Use /getmediacaption to view it and /cancel to cancel a pending update.",
+    bot.send_message(
+        message.chat.id,
+        "yo, caption bot is locked in 🎬\n\n"
+        "I add your saved caption to group and channel admin media.\n"
+        "Tap <b>Set cap</b> to update it or <b>Delete cap</b> to clear it. Protected content starts ON.",
+        reply_markup=_main_menu(),
     )
+
+
+@bot.callback_query_handler(func=lambda call: call.data in ("caption:set", "caption:delete", "caption:cancel", "caption:protect"))
+def handle_caption_button(call):
+    user = getattr(call, "from_user", None)
+    message = getattr(call, "message", None)
+    if (
+        not user
+        or user.id not in ADMIN_USER_IDS
+        or not message
+        or not message.chat
+        or message.chat.type != "private"
+    ):
+        bot.answer_callback_query(call.id, "Not authorized")
+        if user:
+            bot.send_message(user.id, f"🚫 Not authorized. Contact the admin: {html.escape(CONTACT)}")
+        return
+
+    if call.data == "caption:set":
+        bot.set_state(user.id, "awaiting_media_caption", message.chat.id)
+        current = get_caption() or "<i>No caption is set yet.</i>"
+        bot.answer_callback_query(call.id)
+        bot.send_message(
+            message.chat.id,
+            "Current caption:\n\n" + current + "\n\nSend the new caption as text. Telegram HTML tags are supported.",
+            reply_markup=_cancel_menu(),
+        )
+    elif call.data == "caption:delete":
+        delete_caption()
+        bot.delete_state(user.id, message.chat.id)
+        bot.answer_callback_query(call.id, "Caption deleted")
+        bot.send_message(message.chat.id, "Caption deleted 🧹", reply_markup=_main_menu())
+    elif call.data == "caption:cancel":
+        bot.delete_state(user.id, message.chat.id)
+        bot.answer_callback_query(call.id, "Cancelled")
+        bot.send_message(message.chat.id, "All good, cancelled.", reply_markup=_main_menu())
+    else:
+        enabled = not get_protected_content()
+        set_protected_content(enabled)
+        bot.answer_callback_query(call.id, f"Protected content {'ON' if enabled else 'OFF'}")
+        status = "ON 🔒 (forwarding and saving restricted)" if enabled else "OFF 🔓"
+        bot.send_message(message.chat.id, f"Protected content is now {status}.", reply_markup=_main_menu())
 
 
 @bot.message_handler(commands=["setmediacaption"], func=_admin_private)
@@ -89,25 +178,28 @@ def begin_caption_update(message):
             if len(text) > 1024:
                 bot.reply_to(message, "That caption exceeds Telegram's 1024 character media caption limit.")
                 return
-            # Arguments after a slash command have shifted entity offsets, so
-            # store them as plain text safely instead of reusing those offsets.
-            set_caption(html.escape(text))
+            set_caption(_caption_markup(text))
             bot.reply_to(message, "Saved. New eligible group media will use this caption.")
             return
+    current = get_caption() or "<i>No caption is set yet.</i>"
     bot.set_state(message.from_user.id, "awaiting_media_caption", message.chat.id)
-    bot.reply_to(message, "Send the caption you want me to add in your next message. Use /cancel to stop.")
+    bot.send_message(
+        message.chat.id,
+        "Current caption:\n\n" + current + "\n\nSend the new caption, or cancel.",
+        reply_markup=_cancel_menu(),
+    )
 
 
 @bot.message_handler(commands=["getmediacaption"], func=_admin_private)
 def show_caption(message):
     caption = get_caption()
-    bot.reply_to(message, caption or "No media caption is set.")
+    bot.reply_to(message, caption or "No media caption is set.", reply_markup=_main_menu())
 
 
 @bot.message_handler(commands=["cancel"], func=_admin_private)
 def cancel_caption_update(message):
     bot.delete_state(message.from_user.id, message.chat.id)
-    bot.reply_to(message, "Cancelled.")
+    bot.reply_to(message, "Cancelled.", reply_markup=_main_menu())
 
 
 @bot.message_handler(
@@ -120,18 +212,21 @@ def save_next_message_as_caption(message):
     if message.content_type != "text" or not (message.text or "").strip():
         bot.reply_to(message, "Please send the caption as text, or use /cancel.")
         return
-    caption_html = telebot.formatting.apply_html_entities(message.text, message.entities)
     if len(message.text) > 1024:
         bot.reply_to(message, "That caption exceeds Telegram's 1024 character media caption limit. Send a shorter caption.")
         return
+    caption_html = _caption_markup(message.text, message.entities)
     set_caption(caption_html)
     bot.delete_state(message.from_user.id, message.chat.id)
-    bot.reply_to(message, "Saved. New eligible group media will use this caption.")
+    bot.reply_to(message, "Saved. New eligible group media will use this caption.", reply_markup=_main_menu())
 
 
-@bot.message_handler(commands=["setmediacaption", "getmediacaption", "cancel"], func=lambda message: message.chat.type == "private")
-def reject_unconfigured_admin(message):
-    bot.reply_to(message, "You are not allowed to configure this bot.")
+@bot.message_handler(
+    content_types=["text", "photo", "video", "document", "audio", "animation", "voice", "sticker", "video_note"],
+    func=lambda message: message.chat.type == "private" and not _is_configured_admin(message),
+)
+def reject_unauthorized_private_access(message):
+    bot.reply_to(message, f"🚫 Not authorized. Contact the admin: {html.escape(CONTACT)}")
 
 
 def _schedule_delete(chat_id, message_id, delay):
@@ -145,6 +240,7 @@ group_media_caption.configure(
     anonymous_bot_id=int(os.getenv("GROUP_ANONYMOUS_BOT_ID", "1087968824")),
     get_caption=get_caption,
     schedule_delete=_schedule_delete,
+    get_protected_content=get_protected_content,
 )
 group_media_caption.register_handlers()
 

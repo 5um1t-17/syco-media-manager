@@ -22,14 +22,16 @@ _bot_delete_permission_cache = {}
 bot = None
 GROUP_ANONYMOUS_BOT_ID = 1087968824
 caption_getter = lambda: ""
+protected_content_getter = lambda: True
 schedule_delete_fn = lambda chat_id, message_id, delay: None
 admin_reply_vanish_seconds = 90
 
-def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90):
-    global bot, GROUP_ANONYMOUS_BOT_ID, caption_getter, schedule_delete_fn, admin_reply_vanish_seconds
+def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None):
+    global bot, GROUP_ANONYMOUS_BOT_ID, caption_getter, protected_content_getter, schedule_delete_fn, admin_reply_vanish_seconds
     bot = bot_client
     GROUP_ANONYMOUS_BOT_ID = anonymous_bot_id
     caption_getter = get_caption
+    protected_content_getter = get_protected_content or (lambda: True)
     schedule_delete_fn = schedule_delete
     admin_reply_vanish_seconds = reply_vanish_seconds
 
@@ -40,8 +42,12 @@ def register_handlers():
     )(handle_configured_admin_group_media)
 
 def _is_group_admin_media_sender(message):
-    if not message.chat or message.chat.type not in ('group', 'supergroup'):
+    if not message.chat or message.chat.type not in ('group', 'supergroup', 'channel'):
         return False
+    # Channel posts are published by channel admins. The bot only receives
+    # channel_post updates when it has been added to that channel.
+    if message.chat.type == 'channel':
+        return True
     # Telegram hides the real sender when an admin posts anonymously. In that
     # case the message is sent as the group itself, which is only available to
     # admins using the group's anonymous posting mode.
@@ -140,13 +146,14 @@ def _bot_can_delete_group_messages(chat_id):
     try:
         bot_id = getattr(getattr(bot, 'user', None), 'id', None) or bot.get_me().id
         member = bot.get_chat_member(chat_id, bot_id)
-        can_delete = (
-            getattr(member, 'status', None) == 'creator'
-            or (
-                getattr(member, 'status', None) == 'administrator'
-                and bool(getattr(member, 'can_delete_messages', False))
-            )
-        )
+        chat = bot.get_chat(chat_id)
+        can_delete = getattr(member, 'status', None) == 'creator'
+        if getattr(member, 'status', None) == 'administrator':
+            can_delete = bool(getattr(member, 'can_delete_messages', False))
+            # Reposting a channel post requires post permission; replacing the
+            # original also requires delete permission.
+            if getattr(chat, 'type', None) == 'channel':
+                can_delete = can_delete and bool(getattr(member, 'can_post_messages', False))
     except Exception as e:
         print(f"[group-media-caption] couldn't verify bot delete permission chat={chat_id}: {e}")
         return False
@@ -206,6 +213,7 @@ def _repost_group_media(messages):
                 print(f"[group-media-caption] skipped chat={chat_id} message={message.message_id}: unsupported media type")
                 return
             kwargs = {"caption": caption_html, "parse_mode": "HTML"}
+            kwargs['protect_content'] = bool(protected_content_getter())
             # Telegram supports the native spoiler overlay for visual media.
             # Documents, audio, and voice messages have no Bot API spoiler flag.
             if kind in ('photo', 'video', 'animation'):
@@ -250,6 +258,7 @@ def _repost_group_media(messages):
                     media = InputMediaDocument(file_id, caption=caption, parse_mode='HTML')
                 media_items.append(media)
             kwargs = {}
+            kwargs['protect_content'] = bool(protected_content_getter())
             thread_id = getattr(messages[0], 'message_thread_id', None)
             if thread_id is not None:
                 kwargs['message_thread_id'] = thread_id
