@@ -273,4 +273,4 @@ def run_polling():
 
 
 if __name__ == "__main__":
-    run_polling()
+    raise SystemExit("Start this app with 'python web.py' so Telegram can deliver updates by webhook.")
