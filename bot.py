@@ -260,7 +260,7 @@ group_media_caption.configure(
 group_media_caption.register_handlers()
 
 
-if __name__ == "__main__":
+def run_polling():
     print("Telegram caption bot starting", flush=True)
     while True:
         try:
@@ -270,3 +270,7 @@ if __name__ == "__main__":
             # enters its own recovery loop, so retry it here on transient errors.
             print(f"Telegram polling startup/request failed: {exc}; retrying in 5 seconds", flush=True)
             time.sleep(5)
+
+
+if __name__ == "__main__":
+    run_polling()
