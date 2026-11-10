@@ -107,6 +107,20 @@ def _get_group_media_file(message):
             return kind, media.file_id
     return None, None
 
+def _get_video_cover_file_id(message):
+    """Reuse a Telegram-provided video cover/thumbnail without fetching media bytes."""
+    video = getattr(message, 'video', None)
+    if not video:
+        return None
+    covers = getattr(video, 'cover', None) or []
+    if covers:
+        # Telegram's cover list contains sizes of the same cover image.
+        return covers[-1].file_id
+    # Some Bot API updates expose only the legacy thumbnail field. The cover
+    # parameter accepts an existing Telegram photo file_id, so reuse it directly.
+    thumbnail = getattr(video, 'thumbnail', None)
+    return getattr(thumbnail, 'file_id', None) if thumbnail else None
+
 class _CaptionTextExtractor(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -269,6 +283,12 @@ def _repost_group_media(messages):
             # Documents, audio, and voice messages have no Bot API spoiler flag.
             if kind in ('photo', 'video', 'animation'):
                 kwargs['has_spoiler'] = True
+            if kind == 'video':
+                cover_file_id = _get_video_cover_file_id(message)
+                if cover_file_id:
+                    # A Telegram-hosted cover is already on Telegram's servers;
+                    # passing its file_id avoids downloading the video or cover.
+                    kwargs['cover'] = cover_file_id
             thread_id = getattr(message, 'message_thread_id', None)
             if thread_id is not None:
                 kwargs['message_thread_id'] = thread_id
@@ -302,7 +322,14 @@ def _repost_group_media(messages):
                 if kind == 'photo':
                     media = InputMediaPhoto(file_id, caption=caption, parse_mode='HTML', has_spoiler=True)
                 elif kind == 'video':
-                    media = InputMediaVideo(file_id, caption=caption, parse_mode='HTML', has_spoiler=True)
+                    cover_file_id = _get_video_cover_file_id(item)
+                    media = InputMediaVideo(
+                        file_id,
+                        caption=caption,
+                        parse_mode='HTML',
+                        has_spoiler=True,
+                        cover=cover_file_id,
+                    )
                 elif kind == 'audio':
                     media = InputMediaAudio(file_id, caption=caption, parse_mode='HTML')
                 else:
