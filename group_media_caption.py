@@ -29,8 +29,14 @@ _last_reaction_by_chat = {}
 _last_reaction_lock = Lock()
 REACTION_EMOJIS = ('🔥', '⚡', '💋', '❤‍🔥')
 REACTION_INTERVAL_SECONDS = 1.1
-MAX_VIDEO_DOWNLOAD_BYTES = 20 * 1024 * 1024
+# Leave headroom below Telegram's documented 20 MB cloud download ceiling so
+# borderline files do not waste a download attempt on the hosted Bot API.
+MAX_VIDEO_DOWNLOAD_BYTES = 19 * 1024 * 1024
 MAX_GENERATED_COVER_BYTES = 100 * 1024
+# Telegram updates can be handled concurrently across chats. Keep frame extraction
+# single-file-at-a-time so FFmpeg and the in-memory download stay within Render's
+# small free-instance memory/CPU budget.
+_frame_extraction_lock = Lock()
 
 bot = None
 GROUP_ANONYMOUS_BOT_ID = 1087968824
@@ -127,6 +133,12 @@ def _get_video_cover_file_id(message):
     return getattr(thumbnail, 'file_id', None) if thumbnail else None
 
 def _extract_first_frame_cover(message, cover_name='video-cover.jpg'):
+    """Serialize optional cover extraction to bound peak resource use."""
+    with _frame_extraction_lock:
+        return _extract_first_frame_cover_locked(message, cover_name)
+
+
+def _extract_first_frame_cover_locked(message, cover_name='video-cover.jpg'):
     """Read a small eligible video into RAM and extract a <=100 KB first-frame JPEG."""
     video = getattr(message, 'video', None)
     if not video:
@@ -135,7 +147,7 @@ def _extract_first_frame_cover(message, cover_name='video-cover.jpg'):
     if reported_size and reported_size > MAX_VIDEO_DOWNLOAD_BYTES:
         print(
             f"[group-media-caption] can't extract cover message={message.message_id}: "
-            f"video is {reported_size} bytes; Bot API download limit is 20 MiB",
+            f"video is {reported_size} bytes; safe extraction limit is 19 MiB",
             flush=True,
         )
         return None
@@ -145,7 +157,7 @@ def _extract_first_frame_cover(message, cover_name='video-cover.jpg'):
         if getattr(telegram_file, 'file_size', None) and telegram_file.file_size > MAX_VIDEO_DOWNLOAD_BYTES:
             print(
                 f"[group-media-caption] can't extract cover message={message.message_id}: "
-                f"Telegram reports {telegram_file.file_size} bytes; Bot API download limit is 20 MiB",
+                f"Telegram reports {telegram_file.file_size} bytes; safe extraction limit is 19 MiB",
                 flush=True,
             )
             return None
