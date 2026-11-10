@@ -29,24 +29,27 @@ REACTION_INTERVAL_SECONDS = 1.1
 bot = None
 GROUP_ANONYMOUS_BOT_ID = 1087968824
 caption_getter = lambda: ""
+tag_getter = lambda: ""
 protected_content_getter = lambda: True
 schedule_delete_fn = lambda chat_id, message_id, delay: None
 admin_reply_vanish_seconds = 90
 
-def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None):
-    global bot, GROUP_ANONYMOUS_BOT_ID, caption_getter, protected_content_getter, schedule_delete_fn, admin_reply_vanish_seconds
+def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None, get_tag=None):
+    global bot, GROUP_ANONYMOUS_BOT_ID, caption_getter, tag_getter, protected_content_getter, schedule_delete_fn, admin_reply_vanish_seconds
     bot = bot_client
     GROUP_ANONYMOUS_BOT_ID = anonymous_bot_id
     caption_getter = get_caption
+    tag_getter = get_tag or (lambda: "")
     protected_content_getter = get_protected_content or (lambda: True)
     schedule_delete_fn = schedule_delete
     admin_reply_vanish_seconds = reply_vanish_seconds
 
 def register_handlers():
-    bot.message_handler(
-        content_types=['photo', 'video', 'document', 'audio', 'animation', 'voice'],
-        func=lambda message: _is_group_admin_media_sender(message) and _message_has_supported_media(message),
-    )(handle_configured_admin_group_media)
+    media_types = ['photo', 'video', 'document', 'audio', 'animation', 'voice']
+    media_filter = lambda message: _is_group_admin_media_sender(message) and _message_has_supported_media(message)
+    bot.message_handler(content_types=media_types, func=media_filter)(handle_configured_admin_group_media)
+    # Channel posts are delivered through a separate update type from group messages.
+    bot.channel_post_handler(content_types=media_types)(handle_configured_admin_group_media)
 
 def _is_group_admin_media_sender(message):
     if not message.chat or message.chat.type not in ('group', 'supergroup', 'channel'):
@@ -143,6 +146,8 @@ def _caption_as_html(caption, entities=None):
 
 def _append_saved_caption_html(original_caption, original_entities, saved_caption):
     original_html = _caption_as_html(original_caption, original_entities)
+    if not saved_caption:
+        return original_html
     return f"{original_html}\n\n{saved_caption}" if original_html else saved_caption
 
 def _caption_already_present(messages, saved_caption):
@@ -151,6 +156,25 @@ def _caption_already_present(messages, saved_caption):
         saved_text in (getattr(message, 'caption', None) or '')
         for message in messages
     )
+
+
+def _send_top_tag(chat_id, source_message, protect_content):
+    tag = tag_getter()
+    if not tag:
+        return None
+    kwargs = {
+        'parse_mode': 'HTML',
+        'protect_content': bool(protect_content),
+        'disable_notification': True,
+    }
+    thread_id = getattr(source_message, 'message_thread_id', None)
+    if thread_id is not None:
+        kwargs['message_thread_id'] = thread_id
+    replied_message = getattr(source_message, 'reply_to_message', None)
+    if replied_message is not None:
+        kwargs['reply_to_message_id'] = replied_message.message_id
+        kwargs['allow_sending_without_reply'] = True
+    return bot.send_message(chat_id, tag, **kwargs)
 
 def _reaction_worker(chat_id, reaction_queue):
     while True:
@@ -230,16 +254,22 @@ def _repost_group_media(messages):
         return
     chat_id = messages[0].chat.id
     saved_caption = caption_getter()
-    if not saved_caption:
-        print(f"[group-media-caption] skipped chat={chat_id}: no saved caption is configured")
+    saved_tag = tag_getter()
+    if not saved_caption and not saved_tag:
+        print(f"[group-media-caption] skipped chat={chat_id}: no saved caption or top tag is configured")
         try:
-            bot.reply_to(messages[0], "ℹ️ No saved media caption is set yet. A configured bot admin must set one with /setmediacaption in a private chat.")
+            bot.reply_to(messages[0], "ℹ️ No saved media caption or top tag is set. A configured bot admin can set them from the bot menu.")
         except Exception as reply_error:
             print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_error}")
         return
-    if _caption_already_present(messages, saved_caption):
+    caption_already_present = bool(saved_caption and _caption_already_present(messages, saved_caption))
+    if caption_already_present and not saved_tag:
         print(f"[group-media-caption] already present chat={chat_id}; leaving source unchanged")
         return
+    if caption_already_present:
+        # The media still needs reposting so the separate top tag can sit above it.
+        # Preserve its existing caption without appending the saved caption twice.
+        saved_caption = ""
     if not _bot_can_delete_group_messages(chat_id):
         print(f"[group-media-caption] skipped chat={chat_id}: bot needs Delete Messages permission to replace the source")
         try:
@@ -251,6 +281,7 @@ def _repost_group_media(messages):
             print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_error}")
         return
 
+    top_tag_message = None
     try:
         if len(messages) == 1:
             message = messages[0]
@@ -293,6 +324,7 @@ def _repost_group_media(messages):
             if replied_message is not None:
                 kwargs['reply_to_message_id'] = replied_message.message_id
                 kwargs['allow_sending_without_reply'] = True
+            top_tag_message = _send_top_tag(chat_id, message, kwargs['protect_content'])
             # Resend the received file_id so protected-content groups do not
             # block the replacement through copyMessage's forwarding rules.
             replacement = send_method(chat_id, file_id, **kwargs)
@@ -346,6 +378,7 @@ def _repost_group_media(messages):
             if replied_message is not None:
                 kwargs['reply_to_message_id'] = replied_message.message_id
                 kwargs['allow_sending_without_reply'] = True
+            top_tag_message = _send_top_tag(chat_id, messages[0], album_protected)
             replacements = bot.send_media_group(chat_id, media_items, **kwargs)
             for index, replacement in enumerate(replacements or []):
                 # Telegram treats an album as one reaction target; react only
@@ -361,6 +394,11 @@ def _repost_group_media(messages):
         print(f"[group-media-caption] reposted media chat={chat_id} source_messages={len(messages)}")
     except Exception as e:
         print(f"[group-media-caption] could not replace media in chat={chat_id}: {e}")
+        if top_tag_message is not None:
+            try:
+                bot.delete_message(chat_id, top_tag_message.message_id)
+            except Exception as cleanup_error:
+                print(f"[group-media-caption] couldn't remove tag after failed repost chat={chat_id}: {cleanup_error}")
         try:
             bot.reply_to(messages[0], "⚠️ I couldn't append the saved caption to this media. Please check that the saved caption uses valid Telegram HTML.")
         except Exception as reply_error:
