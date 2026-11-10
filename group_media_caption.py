@@ -1,14 +1,11 @@
 """Group media caption enforcement and ordered reposting."""
 
-import io
-import subprocess
 import time
 import random
 from queue import Queue, Empty
 from html.parser import HTMLParser
 from threading import Lock, RLock, Thread, Timer
 
-import imageio_ffmpeg
 import telebot
 from telebot.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
 
@@ -29,15 +26,6 @@ _last_reaction_by_chat = {}
 _last_reaction_lock = Lock()
 REACTION_EMOJIS = ('🔥', '⚡', '💋', '❤‍🔥')
 REACTION_INTERVAL_SECONDS = 1.1
-# Leave headroom below Telegram's documented 20 MB cloud download ceiling so
-# borderline files do not waste a download attempt on the hosted Bot API.
-MAX_VIDEO_DOWNLOAD_BYTES = 19 * 1024 * 1024
-MAX_GENERATED_COVER_BYTES = 100 * 1024
-# Telegram updates can be handled concurrently across chats. Keep frame extraction
-# single-file-at-a-time so FFmpeg and the in-memory download stay within Render's
-# small free-instance memory/CPU budget.
-_frame_extraction_lock = Lock()
-
 bot = None
 GROUP_ANONYMOUS_BOT_ID = 1087968824
 caption_getter = lambda: ""
@@ -119,92 +107,16 @@ def _get_group_media_file(message):
     return None, None
 
 def _get_video_cover_file_id(message):
-    """Reuse a Telegram-provided video cover/thumbnail without fetching media bytes."""
+    """Return only a Bot API video cover that can be reused as a video cover."""
     video = getattr(message, 'video', None)
     if not video:
         return None
     covers = getattr(video, 'cover', None) or []
     if covers:
-        # Telegram's cover list contains sizes of the same cover image.
+        # Telegram's `cover` field is distinct from the legacy `thumbnail` field.
         return covers[-1].file_id
-    # Some Bot API updates expose only the legacy thumbnail field. The cover
-    # parameter accepts an existing Telegram photo file_id, so reuse it directly.
-    thumbnail = getattr(video, 'thumbnail', None)
-    return getattr(thumbnail, 'file_id', None) if thumbnail else None
-
-def _extract_first_frame_cover(message, cover_name='video-cover.jpg'):
-    """Serialize optional cover extraction to bound peak resource use."""
-    with _frame_extraction_lock:
-        return _extract_first_frame_cover_locked(message, cover_name)
-
-
-def _extract_first_frame_cover_locked(message, cover_name='video-cover.jpg'):
-    """Read a small eligible video into RAM and extract a <=100 KB first-frame JPEG."""
-    video = getattr(message, 'video', None)
-    if not video:
-        return None
-    reported_size = getattr(video, 'file_size', None)
-    if reported_size and reported_size > MAX_VIDEO_DOWNLOAD_BYTES:
-        print(
-            f"[group-media-caption] can't extract cover message={message.message_id}: "
-            f"video is {reported_size} bytes; safe extraction limit is 19 MiB",
-            flush=True,
-        )
-        return None
-
-    try:
-        telegram_file = bot.get_file(video.file_id)
-        if getattr(telegram_file, 'file_size', None) and telegram_file.file_size > MAX_VIDEO_DOWNLOAD_BYTES:
-            print(
-                f"[group-media-caption] can't extract cover message={message.message_id}: "
-                f"Telegram reports {telegram_file.file_size} bytes; safe extraction limit is 19 MiB",
-                flush=True,
-            )
-            return None
-        video_bytes = bot.download_file(telegram_file.file_path)
-        if len(video_bytes) > MAX_VIDEO_DOWNLOAD_BYTES:
-            print(f"[group-media-caption] can't extract cover message={message.message_id}: downloaded video exceeds 20 MiB", flush=True)
-            return None
-    except Exception as error:
-        print(f"[group-media-caption] couldn't read video for cover message={message.message_id}: {error}", flush=True)
-        return None
-
-    try:
-        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception as error:
-        print(f"[group-media-caption] FFmpeg unavailable for message={message.message_id}: {error}", flush=True)
-        return None
-
-    # At most three decode attempts keep CPU use bounded on Render's free tier.
-    for max_side, quality in ((320, 20), (240, 26), (160, 31)):
-        command = [
-            ffmpeg, '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0',
-            '-frames:v', '1', '-vf',
-            f"scale=w='min({max_side},iw)':h='min({max_side},ih)':force_original_aspect_ratio=decrease",
-            '-q:v', str(quality), '-threads', '1', '-f', 'image2pipe',
-            '-vcodec', 'mjpeg', 'pipe:1',
-        ]
-        try:
-            result = subprocess.run(
-                command,
-                input=video_bytes,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=10,
-                check=False,
-            )
-        except Exception as error:
-            print(f"[group-media-caption] frame extraction failed message={message.message_id}: {error}", flush=True)
-            return None
-        if result.returncode == 0 and result.stdout and len(result.stdout) <= MAX_GENERATED_COVER_BYTES:
-            print(
-                f"[group-media-caption] extracted first-frame cover message={message.message_id} "
-                f"size={len(result.stdout)} bytes",
-                flush=True,
-            )
-            return telebot.types.InputFile(io.BytesIO(result.stdout), file_name=cover_name)
-
-    print(f"[group-media-caption] couldn't fit first-frame cover under 100 KiB for message={message.message_id}", flush=True)
+    # Legacy thumbnails have Telegram's Thumbnail file type and cannot be used
+    # in the `cover` parameter, which expects a reusable Photo file.
     return None
 
 class _CaptionTextExtractor(HTMLParser):
@@ -371,12 +283,8 @@ def _repost_group_media(messages):
                 kwargs['has_spoiler'] = True
             if kind == 'video':
                 cover_file_id = _get_video_cover_file_id(message)
-                if not cover_file_id:
-                    cover_file_id = _extract_first_frame_cover(message)
                 if cover_file_id:
-                    # Existing Telegram covers are reused by file_id. An extracted
-                    # cover is uploaded as a small multipart image alongside the
-                    # video file_id; the source video is never uploaded from Render.
+                    # Reuse only Telegram's existing cover; never download the video.
                     kwargs['cover'] = cover_file_id
             thread_id = getattr(message, 'message_thread_id', None)
             if thread_id is not None:
@@ -387,7 +295,6 @@ def _repost_group_media(messages):
             _keep_replacement_message(chat_id, replacement)
         else:
             media_items = []
-            temporary_cover_message_ids = []
             album_protected = bool(protected_content_getter(chat_id))
             album_thread_id = getattr(messages[0], 'message_thread_id', None)
             caption_index = next((i for i, item in enumerate(messages) if getattr(item, 'caption', None)), 0)
@@ -415,22 +322,6 @@ def _repost_group_media(messages):
                     media = InputMediaPhoto(file_id, caption=caption, parse_mode='HTML', has_spoiler=True)
                 elif kind == 'video':
                     cover_file_id = _get_video_cover_file_id(item)
-                    if not cover_file_id:
-                        generated_cover = _extract_first_frame_cover(item, f'video-cover-{index}.jpg')
-                        if generated_cover:
-                            try:
-                                temp_cover = bot.send_photo(
-                                    chat_id,
-                                    generated_cover,
-                                    has_spoiler=True,
-                                    protect_content=album_protected,
-                                    disable_notification=True,
-                                    message_thread_id=album_thread_id,
-                                )
-                                temporary_cover_message_ids.append(temp_cover.message_id)
-                                cover_file_id = temp_cover.photo[-1].file_id
-                            except Exception as cover_error:
-                                print(f"[group-media-caption] couldn't upload temporary album cover chat={chat_id}: {cover_error}", flush=True)
                     media = InputMediaVideo(
                         file_id,
                         caption=caption,
@@ -447,14 +338,7 @@ def _repost_group_media(messages):
             kwargs['protect_content'] = album_protected
             if album_thread_id is not None:
                 kwargs['message_thread_id'] = album_thread_id
-            try:
-                replacements = bot.send_media_group(chat_id, media_items, **kwargs)
-            finally:
-                for temporary_message_id in temporary_cover_message_ids:
-                    try:
-                        bot.delete_message(chat_id, temporary_message_id)
-                    except Exception as cleanup_error:
-                        print(f"[group-media-caption] couldn't remove temporary cover chat={chat_id} message={temporary_message_id}: {cleanup_error}", flush=True)
+            replacements = bot.send_media_group(chat_id, media_items, **kwargs)
             for index, replacement in enumerate(replacements or []):
                 # Telegram treats an album as one reaction target; react only
                 # to its first replacement message.
