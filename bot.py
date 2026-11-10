@@ -76,28 +76,6 @@ def delete_caption():
         settings_collection.delete_one({"_id": "media_caption"})
 
 
-def get_media_tag():
-    with db_lock:
-        setting = settings_collection.find_one({"_id": "media_tag"})
-    if not setting:
-        return ""
-    return setting.get("value", "")
-
-
-def set_media_tag(tag):
-    with db_lock:
-        settings_collection.update_one(
-            {"_id": "media_tag"},
-            {"$set": {"value": tag}},
-            upsert=True,
-        )
-
-
-def delete_media_tag():
-    with db_lock:
-        settings_collection.delete_one({"_id": "media_tag"})
-
-
 def get_protected_content(chat_id=None):
     if chat_id is not None:
         with db_lock:
@@ -202,10 +180,6 @@ def _main_menu():
         telebot.types.InlineKeyboardButton("✍️ Set cap", callback_data="caption:set"),
         telebot.types.InlineKeyboardButton("🗑 Delete cap", callback_data="caption:delete"),
     )
-    markup.row(
-        telebot.types.InlineKeyboardButton("🏷 Set top tag", callback_data="tag:set"),
-        telebot.types.InlineKeyboardButton("🗑 Delete tag", callback_data="tag:delete"),
-    )
     return markup
 
 
@@ -229,13 +203,13 @@ def admin_help(message):
         message.chat.id,
         "yo, caption bot is locked in 🎬\n\n"
         "I add your saved caption to group and channel admin media.\n"
-        "Set or delete the caption, and set or delete a separate top tag shown above reposted media. Protected content starts ON.\n"
+        "Tap <b>Set cap</b> to update the saved media caption or <b>Delete cap</b> to clear it. Protected content starts ON.\n"
         "In a group, admins can use /protection on, /protection off, or /protection reset.",
         reply_markup=_main_menu(),
     )
 
 
-@bot.callback_query_handler(func=lambda call: call.data in ("caption:set", "caption:delete", "tag:set", "tag:delete", "caption:cancel"))
+@bot.callback_query_handler(func=lambda call: call.data in ("caption:set", "caption:delete", "caption:cancel"))
 def handle_caption_button(call):
     user = getattr(call, "from_user", None)
     message = getattr(call, "message", None)
@@ -260,20 +234,6 @@ def handle_caption_button(call):
             "Current caption:\n\n" + current + "\n\nSend the new caption as text. Telegram HTML tags are supported.",
             reply_markup=_cancel_menu(),
         )
-    elif call.data == "tag:set":
-        bot.set_state(user.id, "awaiting_media_tag", message.chat.id)
-        current = get_media_tag() or "<i>No top tag is set yet.</i>"
-        bot.answer_callback_query(call.id)
-        bot.send_message(
-            message.chat.id,
-            "Current top tag:\n\n" + current + "\n\nSend the tag text. It will be posted as a separate message above each reposted media item. HTML tags are supported.",
-            reply_markup=_cancel_menu(),
-        )
-    elif call.data == "tag:delete":
-        delete_media_tag()
-        bot.delete_state(user.id, message.chat.id)
-        bot.answer_callback_query(call.id, "Top tag deleted")
-        bot.send_message(message.chat.id, "Top tag deleted 🧹", reply_markup=_main_menu())
     elif call.data == "caption:delete":
         delete_caption()
         bot.delete_state(user.id, message.chat.id)
@@ -318,32 +278,6 @@ def delete_caption_command(message):
     bot.reply_to(message, "Caption deleted 🧹", reply_markup=_main_menu())
 
 
-@bot.message_handler(commands=["settag"], func=_admin_private)
-def begin_media_tag_update(message):
-    parts = (message.text or "").split(maxsplit=1)
-    if len(parts) > 1 and parts[1].strip():
-        tag = parts[1].strip()
-        if len(tag) > 4096:
-            bot.reply_to(message, "That tag exceeds Telegram's 4096 character message limit.")
-            return
-        set_media_tag(_caption_markup(tag))
-        bot.reply_to(message, "Top tag saved. It will appear in a separate message above new reposted media.", reply_markup=_main_menu())
-        return
-    current = get_media_tag() or "<i>No top tag is set yet.</i>"
-    bot.set_state(message.from_user.id, "awaiting_media_tag", message.chat.id)
-    bot.send_message(
-        message.chat.id,
-        "Current top tag:\n\n" + current + "\n\nSend the tag text, or cancel. It will be posted above each media repost. HTML tags are supported.",
-        reply_markup=_cancel_menu(),
-    )
-
-
-@bot.message_handler(commands=["deletetag"], func=_admin_private)
-def delete_media_tag_command(message):
-    delete_media_tag()
-    bot.reply_to(message, "Top tag deleted 🧹", reply_markup=_main_menu())
-
-
 @bot.message_handler(commands=["cancel"], func=_admin_private)
 def cancel_caption_update(message):
     bot.delete_state(message.from_user.id, message.chat.id)
@@ -367,25 +301,6 @@ def save_next_message_as_caption(message):
     set_caption(caption_html)
     bot.delete_state(message.from_user.id, message.chat.id)
     bot.reply_to(message, "Saved. New eligible group media will use this caption.", reply_markup=_main_menu())
-
-
-@bot.message_handler(
-    content_types=["text", "photo", "video", "document", "audio", "animation", "voice"],
-    func=lambda message: _admin_private(message) and bot.get_state(message.from_user.id, message.chat.id) == "awaiting_media_tag",
-)
-def save_next_message_as_tag(message):
-    if message.text and message.text.startswith("/"):
-        return
-    if message.content_type != "text" or not (message.text or "").strip():
-        bot.reply_to(message, "Please send the tag as text, or use /cancel.")
-        return
-    tag = message.text.strip()
-    if len(tag) > 4096:
-        bot.reply_to(message, "That tag exceeds Telegram's 4096 character message limit. Send a shorter tag.")
-        return
-    set_media_tag(_caption_markup(tag, message.entities))
-    bot.delete_state(message.from_user.id, message.chat.id)
-    bot.reply_to(message, "Top tag saved. It will appear above new reposted media.", reply_markup=_main_menu())
 
 
 @bot.message_handler(
@@ -467,8 +382,6 @@ def configure_command_menus():
         telebot.types.BotCommand("start", "Open the caption bot menu"),
         telebot.types.BotCommand("setcap", "Set the media caption"),
         telebot.types.BotCommand("deletecap", "Delete the saved caption"),
-        telebot.types.BotCommand("settag", "Set the top media tag"),
-        telebot.types.BotCommand("deletetag", "Delete the top media tag"),
     ]
     group_commands = [
         telebot.types.BotCommand("protection_on", "Protect new reposts in this group"),
@@ -488,7 +401,6 @@ group_media_caption.configure(
     bot_client=bot,
     anonymous_bot_id=int(os.getenv("GROUP_ANONYMOUS_BOT_ID", "1087968824")),
     get_caption=get_caption,
-    get_tag=get_media_tag,
     schedule_delete=_schedule_delete,
     get_protected_content=get_protected_content,
 )
