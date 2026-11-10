@@ -289,6 +289,10 @@ def _repost_group_media(messages):
             thread_id = getattr(message, 'message_thread_id', None)
             if thread_id is not None:
                 kwargs['message_thread_id'] = thread_id
+            replied_message = getattr(message, 'reply_to_message', None)
+            if replied_message is not None:
+                kwargs['reply_to_message_id'] = replied_message.message_id
+                kwargs['allow_sending_without_reply'] = True
             # Resend the received file_id so protected-content groups do not
             # block the replacement through copyMessage's forwarding rules.
             replacement = send_method(chat_id, file_id, **kwargs)
@@ -338,6 +342,10 @@ def _repost_group_media(messages):
             kwargs['protect_content'] = album_protected
             if album_thread_id is not None:
                 kwargs['message_thread_id'] = album_thread_id
+            replied_message = getattr(messages[0], 'reply_to_message', None)
+            if replied_message is not None:
+                kwargs['reply_to_message_id'] = replied_message.message_id
+                kwargs['allow_sending_without_reply'] = True
             replacements = bot.send_media_group(chat_id, media_items, **kwargs)
             for index, replacement in enumerate(replacements or []):
                 # Telegram treats an album as one reaction target; react only
