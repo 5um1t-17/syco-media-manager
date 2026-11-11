@@ -203,6 +203,7 @@ def admin_help(message):
         message.chat.id,
         "yo, caption bot is locked in 🎬\n\n"
         "I add your saved caption to group and channel admin media.\n"
+        "Reply to one of my media posts with /cc to set or replace its custom caption.\n"
         "Tap <b>Set cap</b> to update the saved media caption or <b>Delete cap</b> to clear it. Protected content starts ON.\n"
         "In a group, admins can use /protection on, /protection off, or /protection reset.",
         reply_markup=_main_menu(),
@@ -384,11 +385,20 @@ def configure_command_menus():
         telebot.types.BotCommand("deletecap", "Delete the saved caption"),
     ]
     group_commands = [
+        telebot.types.BotCommand("cc", "Set a custom caption on replied bot media"),
         telebot.types.BotCommand("protection_on", "Protect new reposts in this group"),
         telebot.types.BotCommand("protection_off", "Allow forwarding of new reposts in this group"),
     ]
     bot.set_my_commands(private_commands, scope=telebot.types.BotCommandScopeAllPrivateChats())
     bot.set_my_commands(group_commands, scope=telebot.types.BotCommandScopeAllGroupChats())
+    bot.set_my_commands(
+        [
+            telebot.types.BotCommand("cc", "Set a custom caption on replied bot media"),
+            telebot.types.BotCommand("protection_on", "Protect new reposts in this group"),
+            telebot.types.BotCommand("protection_off", "Allow forwarding of new reposts in this group"),
+        ],
+        scope=telebot.types.BotCommandScopeAllChatAdministrators(),
+    )
 
 
 def _schedule_delete(chat_id, message_id, delay):

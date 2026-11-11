@@ -2,6 +2,8 @@
 
 import time
 import random
+import re
+import html
 from queue import Queue, Empty
 from html.parser import HTMLParser
 from threading import Lock, RLock, Thread, Timer
@@ -22,6 +24,8 @@ _group_admin_status_lock = RLock()
 _bot_delete_permission_cache = {}
 _reaction_queues = {}
 _reaction_queues_lock = Lock()
+_custom_caption_pending = {}
+_custom_caption_pending_lock = Lock()
 _last_reaction_by_chat = {}
 _last_reaction_lock = Lock()
 REACTION_EMOJIS = ('🔥', '⚡', '💋', '❤‍🔥')
@@ -46,8 +50,203 @@ def register_handlers():
     media_types = ['photo', 'video', 'document', 'audio', 'animation', 'voice']
     media_filter = lambda message: _is_group_admin_media_sender(message) and _message_has_supported_media(message)
     bot.message_handler(content_types=media_types, func=media_filter)(handle_configured_admin_group_media)
+    bot.message_handler(commands=['cc'], func=_is_group_admin_command)(handle_custom_caption_command)
+    bot.message_handler(content_types=['text'], func=_has_pending_custom_caption)(handle_custom_caption_input)
     # Channel posts are delivered through a separate update type from group messages.
     bot.channel_post_handler(content_types=media_types)(handle_configured_admin_group_media)
+    bot.channel_post_handler(commands=['cc'])(handle_custom_caption_command)
+    bot.channel_post_handler(content_types=['text'], func=_has_pending_custom_caption)(handle_custom_caption_input)
+
+
+def _is_group_admin_command(message):
+    return bool(
+        message.chat
+        and message.chat.type in ('group', 'supergroup')
+        and _is_group_admin_media_sender(message)
+    )
+
+
+def _custom_caption_actor_key(message):
+    if message.chat.type == 'channel':
+        # Channel posts are authored by channel admins, but Telegram hides which admin.
+        return ('channel', message.chat.id)
+    sender_chat = getattr(message, 'sender_chat', None)
+    if sender_chat and sender_chat.id == message.chat.id:
+        return ('anonymous_chat_admin', sender_chat.id)
+    if message.from_user:
+        # GroupAnonymousBot's shared ID also lets anonymous admins complete the flow.
+        return ('user', message.from_user.id)
+    return None
+
+
+def _pending_key(message):
+    actor_key = _custom_caption_actor_key(message)
+    return (message.chat.id, actor_key) if actor_key is not None else None
+
+
+def _delete_message_now(chat_id, message_id):
+    if not message_id:
+        return
+    try:
+        bot.delete_message(chat_id, message_id)
+    except Exception as error:
+        print(f"[group-media-caption] couldn't delete workflow message chat={chat_id} message={message_id}: {error}", flush=True)
+
+
+def _expire_custom_caption(key, target_message_id, expires_at):
+    with _custom_caption_pending_lock:
+        pending = _custom_caption_pending.get(key)
+        if not pending or pending['target_message_id'] != target_message_id or pending['expires_at'] != expires_at:
+            return
+        _custom_caption_pending.pop(key, None)
+    _delete_message_now(key[0], pending.get('prompt_message_id'))
+
+
+def _has_pending_custom_caption(message):
+    if not message.chat or message.chat.type not in ('group', 'supergroup', 'channel'):
+        return False
+    if message.chat.type != 'channel' and not _is_group_admin_media_sender(message):
+        return False
+    key = _pending_key(message)
+    if key is None:
+        return False
+    with _custom_caption_pending_lock:
+        pending = _custom_caption_pending.get(key)
+        if pending and pending['expires_at'] <= time.monotonic():
+            _custom_caption_pending.pop(key, None)
+            pending = None
+    if pending and pending.get('prompt_message_id'):
+        _delete_message_now(message.chat.id, pending['prompt_message_id'])
+    return pending is not None
+
+
+def _is_bot_authored_media(message):
+    if not _message_has_supported_media(message):
+        return False
+    if getattr(getattr(message, 'chat', None), 'type', None) == 'channel':
+        # Channel-post updates can omit `from_user`; a channel admin's /cc reply
+        # is the authorization boundary, and Telegram still checks edit rights.
+        return True
+    try:
+        bot_id = bot.get_me().id
+    except Exception as error:
+        print(f"[group-media-caption] couldn't verify bot identity for /cc: {error}", flush=True)
+        return False
+    sender = getattr(message, 'from_user', None)
+    return bool(sender and sender.id == bot_id)
+
+
+def handle_custom_caption_command(message):
+    chat = getattr(message, 'chat', None)
+    if not chat or chat.type not in ('group', 'supergroup', 'channel'):
+        return
+    command_message = message
+    target = getattr(message, 'reply_to_message', None)
+    if not target or not _is_bot_authored_media(target):
+        _delete_message_now(chat.id, command_message.message_id)
+        prompt = bot.send_message(
+            chat.id,
+            "Reply to one of my media posts with /cc to change its caption.",
+            message_thread_id=getattr(message, 'message_thread_id', None),
+        )
+        timer = Timer(7, _delete_message_now, args=(chat.id, prompt.message_id))
+        timer.daemon = True
+        timer.start()
+        return
+
+    key = _pending_key(message)
+    if key is None:
+        _delete_message_now(chat.id, command_message.message_id)
+        return
+    current_caption = getattr(target, 'caption', None) or ''
+    saved_caption = caption_getter()
+    saved_caption_text = _caption_visible_text(saved_caption)
+    if saved_caption_text and current_caption.endswith(saved_caption_text):
+        current_caption = current_caption[:-len(saved_caption_text)].rstrip()
+    current_display = html.escape(current_caption) if current_caption else '<i>None</i>'
+    prompt = bot.send_message(
+        chat.id,
+        "Current custom caption:\n\n" + current_display +
+        "\n\nSend the replacement caption. I’ll keep the saved caption below it and edit this media in place. Send /cancel to stop.",
+        parse_mode='HTML',
+        message_thread_id=getattr(message, 'message_thread_id', None),
+    )
+    expires_at = time.monotonic() + 300
+    pending = {
+        'target_message_id': target.message_id,
+        'prompt_message_id': prompt.message_id,
+        'expires_at': expires_at,
+    }
+    with _custom_caption_pending_lock:
+        previous = _custom_caption_pending.get(key)
+        _custom_caption_pending[key] = pending
+    if previous:
+        _delete_message_now(chat.id, previous.get('prompt_message_id'))
+    timer = Timer(300, _expire_custom_caption, args=(key, target.message_id, expires_at))
+    timer.daemon = True
+    timer.start()
+    _delete_message_now(chat.id, command_message.message_id)
+
+
+def _custom_caption_as_html(message):
+    text = (getattr(message, 'text', None) or '').strip()
+    if re.search(r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|a|tg-spoiler|span)\b", text, re.IGNORECASE):
+        return text
+    return telebot.formatting.apply_html_entities(text, getattr(message, 'entities', None) or None)
+
+
+def handle_custom_caption_input(message):
+    key = _pending_key(message)
+    if key is None:
+        return
+    with _custom_caption_pending_lock:
+        pending = _custom_caption_pending.pop(key, None)
+    if not pending:
+        return
+
+    _delete_message_now(message.chat.id, message.message_id)
+    _delete_message_now(message.chat.id, pending.get('prompt_message_id'))
+    text = (getattr(message, 'text', None) or '').strip()
+    if text.casefold() == '/cancel':
+        return
+    if not text:
+        return
+
+    custom_html = _custom_caption_as_html(message)
+    saved_caption = caption_getter()
+    full_caption = f"{custom_html}\n\n{saved_caption}" if saved_caption else custom_html
+    if len(_caption_visible_text(full_caption)) > 1024:
+        notice = bot.send_message(
+            message.chat.id,
+            "That caption is too long for Telegram. Run /cc again with a shorter custom caption.",
+            message_thread_id=getattr(message, 'message_thread_id', None),
+        )
+        timer = Timer(7, _delete_message_now, args=(message.chat.id, notice.message_id))
+        timer.daemon = True
+        timer.start()
+        return
+
+    try:
+        bot.edit_message_caption(
+            full_caption,
+            chat_id=message.chat.id,
+            message_id=pending['target_message_id'],
+            parse_mode='HTML',
+        )
+    except Exception as error:
+        print(
+            f"[group-media-caption] custom caption edit failed chat={message.chat.id} "
+            f"message={pending['target_message_id']}: {error}",
+            flush=True,
+        )
+        notice = bot.send_message(
+            message.chat.id,
+            "I couldn't edit that media caption. Check that I sent the media and have permission to edit it.",
+            message_thread_id=getattr(message, 'message_thread_id', None),
+        )
+        timer = Timer(7, _delete_message_now, args=(message.chat.id, notice.message_id))
+        timer.daemon = True
+        timer.start()
 
 def _is_group_admin_media_sender(message):
     if not message.chat or message.chat.type not in ('group', 'supergroup', 'channel'):
