@@ -5,6 +5,7 @@ import random
 import re
 import html
 import secrets
+from copy import copy
 from queue import Queue, Empty
 from html.parser import HTMLParser
 from threading import Lock, RLock, Thread, Timer
@@ -15,6 +16,8 @@ from telebot.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, Inp
 GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 1.5
 GROUP_MEDIA_REPOST_SETTLE_SECONDS = 2.0
 GROUP_ADMIN_CACHE_SECONDS = 60
+GROUP_REPOST_MIN_INTERVAL_SECONDS = 3.1
+GROUP_REPOST_MAX_FLOOD_RETRIES = 3
 
 _group_media_album_batches = {}
 _group_media_album_lock = RLock()
@@ -23,6 +26,8 @@ _group_media_repost_queue_lock = RLock()
 _group_admin_status_cache = {}
 _group_admin_status_lock = RLock()
 _bot_delete_permission_cache = {}
+_group_repost_send_slots = {}
+_group_repost_send_slots_lock = Lock()
 _reaction_queues = {}
 _reaction_queues_lock = Lock()
 _custom_caption_pending = {}
@@ -144,13 +149,11 @@ def _send_unprotected_copy(chat_id, source):
 
     file_kind, file_id = _get_group_media_file(source)
     if file_kind and file_id:
-        media = getattr(source, file_kind, None)
-        caption = getattr(source, 'caption', None)
-        caption_entities = getattr(source, 'caption_entities', None) or None
+        caption_html = _caption_for_unprotected_copy(source)
         kwargs = dict(reply_kwargs)
-        if caption is not None:
-            kwargs['caption'] = caption
-            kwargs['caption_entities'] = caption_entities
+        if caption_html:
+            kwargs['caption'] = caption_html
+            kwargs['parse_mode'] = 'HTML'
         if file_kind == 'photo':
             kwargs['has_spoiler'] = bool(getattr(source, 'has_media_spoiler', False))
             return bot.send_photo(chat_id, file_id, **kwargs)
@@ -176,6 +179,50 @@ def _send_unprotected_copy(chat_id, source):
     if content_type == 'video_note' and getattr(source, 'video_note', None):
         return bot.send_video_note(chat_id, source.video_note.file_id, **reply_kwargs)
     raise ValueError(f"unsupported message type for /rs: {content_type or 'unknown'}")
+
+
+def _caption_for_unprotected_copy(source):
+    original_caption = getattr(source, 'caption', None)
+    original_entities = getattr(source, 'caption_entities', None)
+    original_html = _caption_as_html(original_caption, original_entities)
+    saved_caption = caption_getter()
+    if not saved_caption:
+        return original_html
+    saved_text = _caption_visible_text(saved_caption)
+    original_text = _caption_visible_text(original_html)
+    if saved_text and original_text.endswith(saved_text):
+        return _replace_saved_caption_suffix(
+            original_caption or '',
+            original_entities,
+            saved_text,
+            saved_caption,
+        )
+    combined = _append_saved_caption_html(original_caption, original_entities, saved_caption)
+    if len(_caption_visible_text(combined)) > 1024:
+        raise ValueError("combined source and saved captions exceed Telegram's 1024 character limit")
+    return combined
+
+
+def _replace_saved_caption_suffix(original_caption, entities, saved_text, saved_caption_html):
+    prefix_text = original_caption[:-len(saved_text)]
+    if not prefix_text.strip():
+        return saved_caption_html
+
+    # Telegram entity offsets are UTF-16 code units. Clip entities to the prefix
+    # before rebuilding it, so formatting from the old suffix cannot leak over.
+    prefix_boundary = len(prefix_text.encode('utf-16-le')) // 2
+    prefix_entities = []
+    for entity in entities or []:
+        offset = getattr(entity, 'offset', 0)
+        length = getattr(entity, 'length', 0)
+        if offset >= prefix_boundary or length <= 0:
+            continue
+        clipped = copy(entity)
+        clipped.length = min(length, prefix_boundary - offset)
+        prefix_entities.append(clipped)
+    prefix_html = _caption_as_html(prefix_text, prefix_entities or None)
+    separator = '' if prefix_text.endswith(('\n', '\r')) else '\n\n'
+    return f"{prefix_html}{separator}{saved_caption_html}"
 
 
 def handle_resend_command(message):
@@ -563,10 +610,56 @@ def _append_saved_caption_html(original_caption, original_entities, saved_captio
 
 def _caption_already_present(messages, saved_caption):
     saved_text = _caption_visible_text(saved_caption)
-    return bool(saved_text) and any(
-        saved_text in (getattr(message, 'caption', None) or '')
+    if not saved_text or not messages:
+        return False
+    return all(
+        _caption_visible_text(getattr(message, 'caption', None) or '').endswith(saved_text)
         for message in messages
     )
+
+
+def _wait_for_group_repost_slot(chat_id):
+    """Throttle replacement sends per group to avoid Telegram's group flood limits."""
+    now = time.monotonic()
+    with _group_repost_send_slots_lock:
+        due_at = max(now, _group_repost_send_slots.get(chat_id, 0.0))
+        _group_repost_send_slots[chat_id] = due_at + GROUP_REPOST_MIN_INTERVAL_SECONDS
+    delay = due_at - now
+    if delay > 0:
+        time.sleep(delay)
+
+
+def _telegram_retry_after(error):
+    response_data = getattr(error, 'result_json', None)
+    if isinstance(response_data, dict):
+        parameters = response_data.get('parameters') or {}
+        retry_after = parameters.get('retry_after')
+        if isinstance(retry_after, (int, float)):
+            return max(0.0, float(retry_after))
+    match = re.search(r'retry after\s+(\d+(?:\.\d+)?)', str(error), re.IGNORECASE)
+    return float(match.group(1)) if match else None
+
+
+def _send_with_flood_retry(chat_id, send_function, *args, **kwargs):
+    for attempt in range(GROUP_REPOST_MAX_FLOOD_RETRIES + 1):
+        try:
+            return send_function(*args, **kwargs)
+        except Exception as error:
+            retry_after = _telegram_retry_after(error)
+            if retry_after is None or attempt >= GROUP_REPOST_MAX_FLOOD_RETRIES:
+                raise
+            wait_seconds = retry_after + 0.5
+            print(
+                f"[group-media-caption] Telegram flood wait; retrying send in {wait_seconds:.1f}s "
+                f"(attempt {attempt + 1}/{GROUP_REPOST_MAX_FLOOD_RETRIES})",
+                flush=True,
+            )
+            time.sleep(wait_seconds)
+            with _group_repost_send_slots_lock:
+                _group_repost_send_slots[chat_id] = max(
+                    _group_repost_send_slots.get(chat_id, 0.0),
+                    time.monotonic() + GROUP_REPOST_MIN_INTERVAL_SECONDS,
+                )
 
 
 def _reaction_worker(chat_id, reaction_queue):
@@ -655,7 +748,7 @@ def _repost_group_media(messages):
             print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_error}")
         return
     if _caption_already_present(messages, saved_caption):
-        print(f"[group-media-caption] already present chat={chat_id}; leaving source unchanged")
+        print(f"[group-media-caption] already present chat={chat_id} messages={len(messages)}; leaving source unchanged")
         return
     if not _bot_can_delete_group_messages(chat_id):
         print(f"[group-media-caption] skipped chat={chat_id}: bot needs Delete Messages permission to replace the source")
@@ -712,33 +805,33 @@ def _repost_group_media(messages):
                 kwargs['allow_sending_without_reply'] = True
             # Resend the received file_id so protected-content groups do not
             # block the replacement through copyMessage's forwarding rules.
-            replacement = send_method(chat_id, file_id, **kwargs)
+            _wait_for_group_repost_slot(chat_id)
+            replacement = _send_with_flood_retry(chat_id, send_method, chat_id, file_id, **kwargs)
             _keep_replacement_message(chat_id, replacement)
         else:
             media_items = []
             album_protected = bool(protected_content_getter(chat_id))
             album_thread_id = getattr(messages[0], 'message_thread_id', None)
-            caption_index = next((i for i, item in enumerate(messages) if getattr(item, 'caption', None)), 0)
-            caption_source = messages[caption_index]
-            combined_caption = _append_saved_caption_html(
-                getattr(caption_source, 'caption', None),
-                getattr(caption_source, 'caption_entities', None),
-                saved_caption,
-            )
-            if len(_caption_visible_text(combined_caption)) > 1024:
-                print(f"[group-media-caption] skipped album chat={chat_id}: combined caption exceeds 1024 characters")
-                bot.reply_to(messages[0], "⚠️ The combined album caption is too long for Telegram, so I left the original album unchanged.")
-                return
             for index, item in enumerate(messages):
                 kind, file_id = _get_group_media_file(item)
                 if not file_id:
                     print(f"[group-media-caption] skipped album chat={chat_id}: unsupported media item {item.message_id}")
                     return
-                if index == caption_index:
-                    caption = combined_caption
+                original_caption = getattr(item, 'caption', None)
+                original_entities = getattr(item, 'caption_entities', None)
+                if _caption_already_present([item], saved_caption):
+                    caption = _replace_saved_caption_suffix(
+                        original_caption or '',
+                        original_entities,
+                        _caption_visible_text(saved_caption),
+                        saved_caption,
+                    )
                 else:
-                    original_caption = getattr(item, 'caption', None)
-                    caption = _caption_as_html(original_caption, getattr(item, 'caption_entities', None)) if original_caption else None
+                    caption = _append_saved_caption_html(original_caption, original_entities, saved_caption)
+                if len(_caption_visible_text(caption)) > 1024:
+                    print(f"[group-media-caption] skipped album chat={chat_id}: caption exceeds 1024 characters on item {item.message_id}")
+                    bot.reply_to(messages[0], "⚠️ An album caption is too long for Telegram, so I left the original album unchanged.")
+                    return
                 if kind == 'photo':
                     media = InputMediaPhoto(file_id, caption=caption, parse_mode='HTML', has_spoiler=True)
                 elif kind == 'video':
@@ -763,7 +856,8 @@ def _repost_group_media(messages):
             if replied_message is not None:
                 kwargs['reply_to_message_id'] = replied_message.message_id
                 kwargs['allow_sending_without_reply'] = True
-            replacements = bot.send_media_group(chat_id, media_items, **kwargs)
+            _wait_for_group_repost_slot(chat_id)
+            replacements = _send_with_flood_retry(chat_id, bot.send_media_group, chat_id, media_items, **kwargs)
             for index, replacement in enumerate(replacements or []):
                 # Telegram treats an album as one reaction target; react only
                 # to its first replacement message.
