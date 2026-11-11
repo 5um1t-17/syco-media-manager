@@ -3,6 +3,7 @@
 import os
 import html
 import re
+import secrets
 import threading
 
 import telebot
@@ -39,6 +40,8 @@ settings_collection = mongo_client[MONGODB_DATABASE]["settings"]
 mongo_client.admin.command("ping")
 print(f"Connected to MongoDB database '{MONGODB_DATABASE}'", flush=True)
 db_lock = threading.RLock()
+_caption_preview_pending = {}
+_caption_preview_lock = threading.RLock()
 
 
 def get_caption():
@@ -189,6 +192,42 @@ def _cancel_menu():
     return markup
 
 
+def _caption_preview_menu(token):
+    markup = telebot.types.InlineKeyboardMarkup()
+    markup.row(
+        telebot.types.InlineKeyboardButton("✅ Save caption", callback_data=f"caption:confirm:{token}"),
+        telebot.types.InlineKeyboardButton("Cancel", callback_data=f"caption:discard:{token}"),
+    )
+    return markup
+
+
+def _show_caption_preview(user_id, chat_id, caption_html):
+    token = secrets.token_hex(6)
+    key = (user_id, chat_id, token)
+    with _caption_preview_lock:
+        for old_key in [item for item in _caption_preview_pending if item[:2] == (user_id, chat_id)]:
+            _caption_preview_pending.pop(old_key, None)
+        _caption_preview_pending[key] = caption_html
+    bot.delete_state(user_id, chat_id)
+    preview_text = (
+        "<b>Caption preview</b>\n\n"
+        + caption_html
+        + "\n\n<i>This formatted caption will be appended after existing media captions. Save it?</i>"
+    )
+    try:
+        bot.send_message(
+            chat_id,
+            preview_text,
+            parse_mode="HTML",
+            reply_markup=_caption_preview_menu(token),
+        )
+    except Exception as error:
+        with _caption_preview_lock:
+            _caption_preview_pending.pop(key, None)
+        print(f"[caption] preview could not be rendered for admin={user_id}: {error}", flush=True)
+        bot.send_message(chat_id, "I couldn't render that preview. Check the HTML tags and send the caption again.", reply_markup=_main_menu())
+
+
 def _caption_markup(text, entities=None):
     # Prefer Telegram's formatting entities, and also accept explicitly typed
     # Telegram HTML tags in the caption text.
@@ -204,13 +243,14 @@ def admin_help(message):
         "yo, caption bot is locked in 🎬\n\n"
         "I add your saved caption to group and channel admin media.\n"
         "Reply to one of my media posts with /cc to set or replace its custom caption.\n"
+        "Group admins can reply to a message with /rs to send a forwardable copy after confirmation.\n"
         "Tap <b>Set cap</b> to update the saved media caption or <b>Delete cap</b> to clear it. Protected content starts ON.\n"
         "In a group, admins can use /protection on, /protection off, or /protection reset.",
         reply_markup=_main_menu(),
     )
 
 
-@bot.callback_query_handler(func=lambda call: call.data in ("caption:set", "caption:delete", "caption:cancel"))
+@bot.callback_query_handler(func=lambda call: call.data in ("caption:set", "caption:delete", "caption:cancel") or (isinstance(call.data, str) and call.data.startswith(("caption:confirm:", "caption:discard:"))))
 def handle_caption_button(call):
     user = getattr(call, "from_user", None)
     message = getattr(call, "message", None)
@@ -226,6 +266,44 @@ def handle_caption_button(call):
             bot.send_message(user.id, f"🚫 Not authorized. Contact the admin: {html.escape(CONTACT)}")
         return
 
+    if call.data.startswith(("caption:confirm:", "caption:discard:")):
+        action, token = call.data.split(":", 2)[1:]
+        key = (user.id, message.chat.id, token)
+        with _caption_preview_lock:
+            pending_caption = _caption_preview_pending.pop(key, None)
+        if pending_caption is None:
+            bot.answer_callback_query(call.id, "That preview expired")
+            return
+        if action == "confirm":
+            try:
+                set_caption(pending_caption)
+            except Exception as error:
+                print(f"[caption] couldn't save preview for admin={user.id}: {error}", flush=True)
+                bot.answer_callback_query(call.id, "Save failed")
+                bot.edit_message_text(
+                    "I couldn't save the caption. Please try again.",
+                    chat_id=message.chat.id,
+                    message_id=message.message_id,
+                    reply_markup=_main_menu(),
+                )
+                return
+            bot.answer_callback_query(call.id, "Caption saved")
+            bot.edit_message_text(
+                "✅ Caption saved. New eligible media will use it.",
+                chat_id=message.chat.id,
+                message_id=message.message_id,
+                reply_markup=_main_menu(),
+            )
+        else:
+            bot.answer_callback_query(call.id, "Cancelled")
+            bot.edit_message_text(
+                "Caption update cancelled.",
+                chat_id=message.chat.id,
+                message_id=message.message_id,
+                reply_markup=_main_menu(),
+            )
+        return
+
     if call.data == "caption:set":
         bot.set_state(user.id, "awaiting_media_caption", message.chat.id)
         current = get_caption() or "<i>No caption is set yet.</i>"
@@ -233,6 +311,7 @@ def handle_caption_button(call):
         bot.send_message(
             message.chat.id,
             "Current caption:\n\n" + current + "\n\nSend the new caption as text. Telegram HTML tags are supported.",
+            parse_mode="HTML",
             reply_markup=_cancel_menu(),
         )
     elif call.data == "caption:delete":
@@ -255,14 +334,14 @@ def begin_caption_update(message):
             if len(text) > 1024:
                 bot.reply_to(message, "That caption exceeds Telegram's 1024 character media caption limit.")
                 return
-            set_caption(_caption_markup(text))
-            bot.reply_to(message, "Saved. New eligible group media will use this caption.")
+            _show_caption_preview(message.from_user.id, message.chat.id, _caption_markup(text))
             return
     current = get_caption() or "<i>No caption is set yet.</i>"
     bot.set_state(message.from_user.id, "awaiting_media_caption", message.chat.id)
     bot.send_message(
         message.chat.id,
         "Current caption:\n\n" + current + "\n\nSend the new caption, or cancel.",
+        parse_mode="HTML",
         reply_markup=_cancel_menu(),
     )
 
@@ -299,9 +378,7 @@ def save_next_message_as_caption(message):
         bot.reply_to(message, "That caption exceeds Telegram's 1024 character media caption limit. Send a shorter caption.")
         return
     caption_html = _caption_markup(message.text, message.entities)
-    set_caption(caption_html)
-    bot.delete_state(message.from_user.id, message.chat.id)
-    bot.reply_to(message, "Saved. New eligible group media will use this caption.", reply_markup=_main_menu())
+    _show_caption_preview(message.from_user.id, message.chat.id, caption_html)
 
 
 @bot.message_handler(
@@ -385,7 +462,8 @@ def configure_command_menus():
         telebot.types.BotCommand("deletecap", "Delete the saved caption"),
     ]
     group_commands = [
-        telebot.types.BotCommand("cc", "Set a custom caption on replied bot media"),
+        telebot.types.BotCommand("cc", "Custom caption; reply with /cc r to reset"),
+        telebot.types.BotCommand("rs", "Confirm and resend a forwardable copy"),
         telebot.types.BotCommand("protection_on", "Protect new reposts in this group"),
         telebot.types.BotCommand("protection_off", "Allow forwarding of new reposts in this group"),
     ]
@@ -393,7 +471,8 @@ def configure_command_menus():
     bot.set_my_commands(group_commands, scope=telebot.types.BotCommandScopeAllGroupChats())
     bot.set_my_commands(
         [
-            telebot.types.BotCommand("cc", "Set a custom caption on replied bot media"),
+            telebot.types.BotCommand("cc", "Custom caption; reply with /cc r to reset"),
+            telebot.types.BotCommand("rs", "Confirm and resend a forwardable copy"),
             telebot.types.BotCommand("protection_on", "Protect new reposts in this group"),
             telebot.types.BotCommand("protection_off", "Allow forwarding of new reposts in this group"),
         ],
