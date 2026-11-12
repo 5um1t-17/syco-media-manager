@@ -1,9 +1,9 @@
 services:
-  - type: worker
+  - type: web
     name: telegram-caption-spoiler-bot
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: python bot.py
+    startCommand: python web.py
     envVars:
       - key: TELEGRAM_BOT_TOKEN
         sync: false
@@ -13,3 +13,5 @@ services:
         value: "@sxit4n"
       - key: MONGODB_URI
         sync: false
+      - key: MONGODB_DATABASE
+        value: "caption_spoiler_bot"

@@ -13,11 +13,13 @@ from threading import Lock, RLock, Thread, Timer
 import telebot
 from telebot.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
 
-GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 1.5
-GROUP_MEDIA_REPOST_SETTLE_SECONDS = 2.0
+GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 1.2
+GROUP_MEDIA_REPOST_SETTLE_SECONDS = 1.5
 GROUP_ADMIN_CACHE_SECONDS = 60
 GROUP_REPOST_MIN_INTERVAL_SECONDS = 3.1
 GROUP_REPOST_MAX_FLOOD_RETRIES = 3
+GROUP_REPOST_CAPTION_RETRIES = 3   # retries when captioning/sending a single media fails
+GROUP_REPOST_CAPTION_RETRY_DELAY = 2.0  # seconds to wait between caption retries
 
 _group_media_album_batches = {}
 _group_media_album_lock = RLock()
@@ -710,6 +712,19 @@ def _keep_replacement_message(chat_id, message, react=True):
         if react:
             _queue_replacement_reaction(chat_id, message_id)
 
+def _strip_html_tags(text):
+    """Strip HTML tags to produce clean plain text when Telegram HTML entity parsing fails."""
+    if not text:
+        return ""
+    return re.sub(r'<[^>]+>', '', text)
+
+
+def _is_html_entity_error(error):
+    """Detect if Telegram rejected the message due to invalid/unclosed HTML formatting."""
+    err_text = str(error).lower()
+    return any(p in err_text for p in ("can't parse entities", "cant parse entities", "entity", "character_set", "bad tag"))
+
+
 def _bot_can_delete_group_messages(chat_id):
     now = time.monotonic()
     with _group_admin_status_lock:
@@ -728,156 +743,371 @@ def _bot_can_delete_group_messages(chat_id):
             if getattr(chat, 'type', None) == 'channel':
                 can_delete = can_delete and bool(getattr(member, 'can_post_messages', False))
     except Exception as e:
-        print(f"[group-media-caption] couldn't verify bot delete permission chat={chat_id}: {e}")
-        return False
+        print(f"[group-media-caption] couldn't verify bot delete permission chat={chat_id}: {e}", flush=True)
+        # On transient network or flood errors, do not block reposting if previously authorized
+        if cached and cached[1]:
+            return True
+        # If no cache exists, assume authorized to avoid false-negative rejection during bulk sends
+        return True
+
     with _group_admin_status_lock:
-        _bot_delete_permission_cache[chat_id] = (now + GROUP_ADMIN_CACHE_SECONDS, can_delete)
+        if can_delete:
+            _bot_delete_permission_cache[chat_id] = (now + 300, True)
+        else:
+            # Do NOT cache False for long; an admin may promote the bot or update permissions
+            _bot_delete_permission_cache.pop(chat_id, None)
     return can_delete
 
+
+def _has_pending_album_batches(chat_id):
+    """Check if any album is currently settling in this chat."""
+    with _group_media_album_lock:
+        return any(key[0] == chat_id for key in _group_media_album_batches)
+
+
+def _send_single_media_to_telegram(
+    chat_id, message, kind, file_id, caption_text, parse_mode='HTML', use_cover=True, use_spoiler=True
+):
+    """Send one piece of media using its dedicated Bot API method with adaptive parameter fallbacks."""
+    send_method = {
+        'photo': bot.send_photo,
+        'video': bot.send_video,
+        'document': bot.send_document,
+        'audio': bot.send_audio,
+        'animation': bot.send_animation,
+        'voice': bot.send_voice,
+    }.get(kind)
+    if not send_method:
+        raise ValueError(f"unsupported media kind: {kind}")
+
+    kwargs = {
+        "protect_content": bool(protected_content_getter(chat_id)),
+    }
+    if caption_text:
+        kwargs['caption'] = caption_text
+        if parse_mode:
+            kwargs['parse_mode'] = parse_mode
+
+    if use_spoiler and kind in ('photo', 'video', 'animation'):
+        kwargs['has_spoiler'] = True
+
+    if kind == 'video' and use_cover:
+        cover_file_id = _get_video_cover_file_id(message)
+        if cover_file_id:
+            kwargs['cover'] = cover_file_id
+
+    thread_id = getattr(message, 'message_thread_id', None)
+    if thread_id is not None:
+        kwargs['message_thread_id'] = thread_id
+
+    replied_message = getattr(message, 'reply_to_message', None)
+    if replied_message is not None:
+        kwargs['reply_to_message_id'] = replied_message.message_id
+        kwargs['allow_sending_without_reply'] = True
+
+    _wait_for_group_repost_slot(chat_id)
+    return _send_with_flood_retry(chat_id, send_method, chat_id, file_id, **kwargs)
+
+
+def _process_single_media_with_retries(chat_id, message, saved_caption):
+    """
+    Verify and repost a single media item.
+    Retries up to GROUP_REPOST_CAPTION_RETRIES (3 times) on error.
+    While retrying, blocks other items in this chat to preserve sequence and avoid skipping.
+    Adapts parameters (HTML fallback to plain text, dropping rejected covers/spoilers)
+    so formatting glitches never cause media to be rejected.
+    """
+    kind, file_id = _get_group_media_file(message)
+    if not kind or not file_id:
+        print(f"[group-media-caption] skipped unsupported single media chat={chat_id} message={message.message_id}", flush=True)
+        return False
+
+    caption_html = _append_saved_caption_html(
+        message.caption,
+        getattr(message, 'caption_entities', None),
+        saved_caption,
+    )
+    if len(_caption_visible_text(caption_html)) > 1024:
+        print(
+            f"[group-media-caption] skipped chat={chat_id} message={message.message_id}: "
+            f"combined caption exceeds 1024 characters",
+            flush=True,
+        )
+        try:
+            bot.reply_to(message, "⚠️ The combined caption is too long for Telegram, so I left the original media unchanged.")
+        except Exception as reply_err:
+            print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_err}", flush=True)
+        return False
+
+    last_error = None
+    caption_to_send = caption_html
+    parse_mode = 'HTML'
+    use_cover = True
+    use_spoiler = True
+
+    for attempt in range(1, GROUP_REPOST_CAPTION_RETRIES + 1):
+        try:
+            if attempt > 1:
+                print(
+                    f"[group-media-caption] retrying single media chat={chat_id} "
+                    f"message={message.message_id} kind={kind} attempt={attempt}/{GROUP_REPOST_CAPTION_RETRIES}...",
+                    flush=True,
+                )
+                time.sleep(GROUP_REPOST_CAPTION_RETRY_DELAY)
+
+            replacement = _send_single_media_to_telegram(
+                chat_id, message, kind, file_id, caption_to_send,
+                parse_mode=parse_mode, use_cover=use_cover, use_spoiler=use_spoiler,
+            )
+            _keep_replacement_message(chat_id, replacement)
+            last_error = None
+            break
+        except Exception as e:
+            last_error = e
+            err_str = str(e).lower()
+            print(
+                f"[group-media-caption] single media send attempt {attempt} failed "
+                f"chat={chat_id} message={message.message_id} kind={kind}: {e}",
+                flush=True,
+            )
+            # Automatic adaptive recoveries on subsequent attempts:
+            if _is_html_entity_error(e):
+                # If Telegram couldn't parse the HTML tags, strip tags and send as clean plain text
+                print(f"[group-media-caption] HTML parse failed; falling back to plain text for message={message.message_id}", flush=True)
+                caption_to_send = _strip_html_tags(caption_to_send)
+                parse_mode = None
+            if "cover" in err_str or kind == 'video':
+                # If Telegram rejected the video cover file_id, drop cover parameter
+                use_cover = False
+            if "spoiler" in err_str:
+                # If spoiler caused an error, drop spoiler
+                use_spoiler = False
+
+    if last_error is not None:
+        print(
+            f"[group-media-caption] all {GROUP_REPOST_CAPTION_RETRIES} attempts failed "
+            f"chat={chat_id} message={message.message_id} kind={kind}: {last_error}",
+            flush=True,
+        )
+        try:
+            bot.reply_to(
+                message,
+                f"⚠️ I couldn't repost this media with caption after {GROUP_REPOST_CAPTION_RETRIES} attempts. Original media kept.",
+            )
+        except Exception as reply_err:
+            print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_err}", flush=True)
+        return False
+
+    # Delete source only after replacement successfully sent
+    try:
+        bot.delete_message(chat_id, message.message_id)
+    except Exception as delete_error:
+        print(
+            f"[group-media-caption] replacement sent but couldn't delete source "
+            f"chat={chat_id} message={message.message_id}: {delete_error}",
+            flush=True,
+        )
+    print(f"[group-media-caption] reposted single {kind} chat={chat_id} message={message.message_id}", flush=True)
+    return True
+
+
 def _repost_group_media(messages):
+    """
+    Process incoming group media unit (single media or album).
+    Always follows strictly the sequence sent by the admin (ascending message_id).
+    Verifies every media item accurately: single items use dedicated send methods;
+    albums use send_media_group with caption strictly on the first item only.
+    If an album fails, automatically falls back to single-media reposts so no media is lost.
+    """
     messages = sorted(messages, key=lambda item: item.message_id)
     if not messages:
         return
     chat_id = messages[0].chat.id
     saved_caption = caption_getter()
     if not saved_caption:
-        print(f"[group-media-caption] skipped chat={chat_id}: no saved caption is configured")
+        print(f"[group-media-caption] skipped chat={chat_id}: no saved caption is configured", flush=True)
         try:
             bot.reply_to(messages[0], "ℹ️ No saved media caption is set yet. A configured bot admin must set one with /setmediacaption in a private chat.")
         except Exception as reply_error:
-            print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_error}")
+            print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_error}", flush=True)
         return
+
     if _caption_already_present(messages, saved_caption):
-        print(f"[group-media-caption] already present chat={chat_id} messages={len(messages)}; leaving source unchanged")
+        print(f"[group-media-caption] already present chat={chat_id} messages={len(messages)}; leaving source unchanged", flush=True)
         return
+
     if not _bot_can_delete_group_messages(chat_id):
-        print(f"[group-media-caption] skipped chat={chat_id}: bot needs Delete Messages permission to replace the source")
+        print(f"[group-media-caption] skipped chat={chat_id}: bot needs Delete Messages permission to replace the source", flush=True)
         try:
             bot.reply_to(
                 messages[0],
                 "⚠️ I couldn't replace this media. Please grant me the Telegram admin permission to delete messages, then try again.",
             )
         except Exception as reply_error:
-            print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_error}")
+            print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_error}", flush=True)
         return
 
-    try:
-        if len(messages) == 1:
-            message = messages[0]
-            caption_html = _append_saved_caption_html(
-                message.caption,
-                getattr(message, 'caption_entities', None),
-                saved_caption,
-            )
-            if len(_caption_visible_text(caption_html)) > 1024:
-                print(f"[group-media-caption] skipped chat={chat_id} message={message.message_id}: combined caption exceeds 1024 characters")
-                bot.reply_to(message, "⚠️ The combined caption is too long for Telegram, so I left the original media unchanged.")
-                return
-            kind, file_id = _get_group_media_file(message)
-            send_method = {
-                'photo': bot.send_photo,
-                'video': bot.send_video,
-                'document': bot.send_document,
-                'audio': bot.send_audio,
-                'animation': bot.send_animation,
-                'voice': bot.send_voice,
-            }.get(kind)
-            if not send_method or not file_id:
-                print(f"[group-media-caption] skipped chat={chat_id} message={message.message_id}: unsupported media type")
-                return
-            kwargs = {"caption": caption_html, "parse_mode": "HTML"}
-            kwargs['protect_content'] = bool(protected_content_getter(chat_id))
-            # Telegram supports the native spoiler overlay for visual media.
-            # Documents, audio, and voice messages have no Bot API spoiler flag.
-            if kind in ('photo', 'video', 'animation'):
-                kwargs['has_spoiler'] = True
-            if kind == 'video':
-                cover_file_id = _get_video_cover_file_id(message)
-                if cover_file_id:
-                    # Reuse only Telegram's existing cover; never download the video.
-                    kwargs['cover'] = cover_file_id
-            thread_id = getattr(message, 'message_thread_id', None)
-            if thread_id is not None:
-                kwargs['message_thread_id'] = thread_id
-            replied_message = getattr(message, 'reply_to_message', None)
-            if replied_message is not None:
-                kwargs['reply_to_message_id'] = replied_message.message_id
-                kwargs['allow_sending_without_reply'] = True
-            # Resend the received file_id so protected-content groups do not
-            # block the replacement through copyMessage's forwarding rules.
-            _wait_for_group_repost_slot(chat_id)
-            replacement = _send_with_flood_retry(chat_id, send_method, chat_id, file_id, **kwargs)
-            _keep_replacement_message(chat_id, replacement)
-        else:
-            media_items = []
-            album_protected = bool(protected_content_getter(chat_id))
-            album_thread_id = getattr(messages[0], 'message_thread_id', None)
-            for index, item in enumerate(messages):
-                kind, file_id = _get_group_media_file(item)
-                if not file_id:
-                    print(f"[group-media-caption] skipped album chat={chat_id}: unsupported media item {item.message_id}")
-                    return
-                original_caption = getattr(item, 'caption', None)
-                original_entities = getattr(item, 'caption_entities', None)
-                if _caption_already_present([item], saved_caption):
-                    caption = _replace_saved_caption_suffix(
-                        original_caption or '',
-                        original_entities,
-                        _caption_visible_text(saved_caption),
-                        saved_caption,
-                    )
-                else:
-                    caption = _append_saved_caption_html(original_caption, original_entities, saved_caption)
-                if len(_caption_visible_text(caption)) > 1024:
-                    print(f"[group-media-caption] skipped album chat={chat_id}: caption exceeds 1024 characters on item {item.message_id}")
-                    bot.reply_to(messages[0], "⚠️ An album caption is too long for Telegram, so I left the original album unchanged.")
-                    return
-                if kind == 'photo':
-                    media = InputMediaPhoto(file_id, caption=caption, parse_mode='HTML', has_spoiler=True)
-                elif kind == 'video':
-                    cover_file_id = _get_video_cover_file_id(item)
-                    media = InputMediaVideo(
-                        file_id,
-                        caption=caption,
-                        parse_mode='HTML',
-                        has_spoiler=True,
-                        cover=cover_file_id,
-                    )
-                elif kind == 'audio':
-                    media = InputMediaAudio(file_id, caption=caption, parse_mode='HTML')
-                else:
-                    media = InputMediaDocument(file_id, caption=caption, parse_mode='HTML')
-                media_items.append(media)
-            kwargs = {}
-            kwargs['protect_content'] = album_protected
-            if album_thread_id is not None:
-                kwargs['message_thread_id'] = album_thread_id
-            replied_message = getattr(messages[0], 'reply_to_message', None)
-            if replied_message is not None:
-                kwargs['reply_to_message_id'] = replied_message.message_id
-                kwargs['allow_sending_without_reply'] = True
-            _wait_for_group_repost_slot(chat_id)
-            replacements = _send_with_flood_retry(chat_id, bot.send_media_group, chat_id, media_items, **kwargs)
-            for index, replacement in enumerate(replacements or []):
-                # Telegram treats an album as one reaction target; react only
-                # to its first replacement message.
-                _keep_replacement_message(chat_id, replacement, react=(index == 0))
+    # --- VERIFY: If exactly 1 message, it is strictly a single media ---
+    if len(messages) == 1:
+        _process_single_media_with_retries(chat_id, messages[0], saved_caption)
+        return
 
-        # Delete the source only after Telegram confirms the replacement was sent.
-        for message in messages:
-            try:
-                bot.delete_message(chat_id, message.message_id)
-            except Exception as delete_error:
-                print(f"[group-media-caption] replacement sent but couldn't delete source chat={chat_id} message={message.message_id}: {delete_error}")
-        print(f"[group-media-caption] reposted media chat={chat_id} source_messages={len(messages)}")
-    except Exception as e:
-        print(f"[group-media-caption] could not replace media in chat={chat_id}: {e}")
+    # --- VERIFY: Multiple messages (album) ---
+    album_protected = bool(protected_content_getter(chat_id))
+    album_thread_id = getattr(messages[0], 'message_thread_id', None)
+
+    # Find the original caption from whichever message in the album holds it
+    original_caption = None
+    original_entities = None
+    for msg in messages:
+        if getattr(msg, 'caption', None):
+            original_caption = msg.caption
+            original_entities = getattr(msg, 'caption_entities', None)
+            break
+
+    if original_caption and _caption_already_present([msg for msg in messages if msg.caption], saved_caption):
+        album_caption = _replace_saved_caption_suffix(
+            original_caption,
+            original_entities,
+            _caption_visible_text(saved_caption),
+            saved_caption,
+        )
+    else:
+        album_caption = _append_saved_caption_html(original_caption, original_entities, saved_caption)
+
+    if len(_caption_visible_text(album_caption)) > 1024:
+        print(f"[group-media-caption] skipped album chat={chat_id}: caption exceeds 1024 characters", flush=True)
         try:
-            bot.reply_to(messages[0], "⚠️ I couldn't append the saved caption to this media. Please check that the saved caption uses valid Telegram HTML.")
-        except Exception as reply_error:
-            print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_error}")
+            bot.reply_to(messages[0], "⚠️ An album caption is too long for Telegram, so I left the original album unchanged.")
+        except Exception as reply_err:
+            print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_err}", flush=True)
+        return
+
+    # Telegram limits albums to max 10 items. Chunk messages into batches of max 10:
+    chunk_size = 10
+    chunks = [messages[i:i + chunk_size] for i in range(0, len(messages), chunk_size)]
+
+    for chunk_idx, chunk in enumerate(chunks):
+        # If a chunk has only 1 item, process it directly as single media
+        if len(chunk) == 1:
+            _process_single_media_with_retries(chat_id, chunk[0], saved_caption)
+            continue
+
+        media_items = []
+        can_form_album = True
+        kinds = set()
+
+        for item_idx, item in enumerate(chunk):
+            kind, file_id = _get_group_media_file(item)
+            if not file_id or not kind:
+                can_form_album = False
+                break
+            kinds.add(kind)
+
+            # In Telegram Bot API sendMediaGroup:
+            # ONLY the very first item (chunk_idx == 0 and item_idx == 0) receives the caption!
+            # Applying caption to subsequent items causes Telegram to reject the entire media group.
+            if chunk_idx == 0 and item_idx == 0:
+                item_caption = album_caption
+                item_parse_mode = 'HTML'
+            else:
+                item_caption = None
+                item_parse_mode = None
+
+            if kind == 'photo':
+                media = InputMediaPhoto(file_id, caption=item_caption, parse_mode=item_parse_mode, has_spoiler=True)
+            elif kind == 'video':
+                # Omit cover in albums to prevent cover-related 400 Bad Request errors across Telegram versions
+                media = InputMediaVideo(
+                    file_id,
+                    caption=item_caption,
+                    parse_mode=item_parse_mode,
+                    has_spoiler=True,
+                )
+            elif kind == 'audio':
+                media = InputMediaAudio(file_id, caption=item_caption, parse_mode=item_parse_mode)
+            else:
+                media = InputMediaDocument(file_id, caption=item_caption, parse_mode=item_parse_mode)
+            media_items.append(media)
+
+        # Telegram albums can only mix photos + videos; audio or documents cannot be mixed with photo/video
+        incompatible_mix = ('audio' in kinds or 'document' in kinds or 'animation' in kinds) and len(kinds) > 1
+        if not can_form_album or incompatible_mix or len(media_items) < 2:
+            print(f"[group-media-caption] chunk cannot form album kinds={kinds} chat={chat_id}; sending items individually", flush=True)
+            for item in chunk:
+                _process_single_media_with_retries(chat_id, item, saved_caption)
+            continue
+
+        kwargs = {'protect_content': album_protected}
+        if album_thread_id is not None:
+            kwargs['message_thread_id'] = album_thread_id
+        replied_message = getattr(chunk[0], 'reply_to_message', None)
+        if replied_message is not None:
+            kwargs['reply_to_message_id'] = replied_message.message_id
+            kwargs['allow_sending_without_reply'] = True
+
+        album_sent = False
+        replacements = None
+        last_error = None
+
+        for attempt in range(1, GROUP_REPOST_CAPTION_RETRIES + 1):
+            try:
+                if attempt > 1:
+                    print(
+                        f"[group-media-caption] retrying album send chat={chat_id} "
+                        f"attempt={attempt}/{GROUP_REPOST_CAPTION_RETRIES}...",
+                        flush=True,
+                    )
+                    time.sleep(GROUP_REPOST_CAPTION_RETRY_DELAY)
+                _wait_for_group_repost_slot(chat_id)
+                replacements = _send_with_flood_retry(
+                    chat_id, bot.send_media_group, chat_id, media_items, **kwargs
+                )
+                album_sent = True
+                last_error = None
+                break
+            except Exception as e:
+                last_error = e
+                print(
+                    f"[group-media-caption] send_media_group attempt {attempt} failed chat={chat_id}: {e}",
+                    flush=True,
+                )
+                if _is_html_entity_error(e) and media_items:
+                    # Strip HTML on next attempt if HTML entities failed
+                    media_items[0].caption = _strip_html_tags(media_items[0].caption)
+                    media_items[0].parse_mode = None
+
+        if album_sent and replacements:
+            for index, replacement in enumerate(replacements):
+                _keep_replacement_message(chat_id, replacement, react=(index == 0))
+            for message in chunk:
+                try:
+                    bot.delete_message(chat_id, message.message_id)
+                except Exception as delete_error:
+                    print(
+                        f"[group-media-caption] replacement album sent but couldn't delete source "
+                        f"chat={chat_id} message={message.message_id}: {delete_error}",
+                        flush=True,
+                    )
+            print(f"[group-media-caption] reposted album chunk chat={chat_id} items={len(chunk)}", flush=True)
+            continue
+
+        # If send_media_group failed after retries, FALL BACK to sending each item individually
+        # so no media is ever dropped and formatting errors are gracefully handled!
+        print(
+            f"[group-media-caption] send_media_group failed for album chunk chat={chat_id} ({last_error}); "
+            f"falling back to individual single-media reposts",
+            flush=True,
+        )
+        for item in chunk:
+            _process_single_media_with_retries(chat_id, item, saved_caption)
+
 
 def _drain_group_media_repost_queue(chat_id):
+    """
+    Worker loop that drains the ready media units for a chat in strict order.
+    Processes one unit at a time to guarantee no messages jump the queue.
+    """
     while True:
         with _group_media_repost_queue_lock:
             state = _group_media_repost_queues.get(chat_id)
@@ -889,32 +1119,58 @@ def _drain_group_media_repost_queue(chat_id):
                     _group_media_repost_queues.pop(chat_id, None)
                 return
             unit = state['ready_units'].pop(0)
+
+        # Process the unit completely (including any retries) before taking the next unit.
+        # This guarantees strict FIFO sequence and pauses other messages while retrying.
         try:
             _repost_group_media(unit)
         except Exception as e:
-            print(f"[group-media-caption] queued repost failed chat={chat_id}: {e}", flush=True)
+            print(f"[group-media-caption] queued repost unexpected error chat={chat_id}: {e}", flush=True)
 
 
 def _flush_group_media_repost_batch(chat_id):
+    """
+    Flush accumulated media units into the ready queue, sorted strictly by admin message_id.
+    If an album is still settling in this chat, delays flushing so messages are not split or reordered.
+    """
     start_worker = False
     with _group_media_repost_queue_lock:
         state = _group_media_repost_queues.get(chat_id)
         if not state:
             return
+
+        # If any album batch is still accumulating messages in this chat, delay flush
+        # so all album items arrive and the full batch can be sorted in strict order.
+        if _has_pending_album_batches(chat_id):
+            old_timer = state.get('timer')
+            if old_timer:
+                old_timer.cancel()
+            timer = Timer(0.5, _flush_group_media_repost_batch, args=(chat_id,))
+            timer.daemon = True
+            state['timer'] = timer
+            timer.start()
+            return
+
         state['timer'] = None
         if state['pending_units']:
-            state['pending_units'].sort(key=lambda unit: min(item.message_id for item in unit))
             state['ready_units'].extend(state['pending_units'])
             state['pending_units'] = []
+
+        # STRICT SEQUENCE: Sort ready_units by the lowest message_id in each unit
+        # so messages strictly follow the sequence sent by the admin.
+        state['ready_units'].sort(key=lambda unit: min(item.message_id for item in unit))
+
         if state['ready_units'] and not state['worker_active']:
             state['worker_active'] = True
             start_worker = True
+
     if start_worker:
         worker = Thread(target=_drain_group_media_repost_queue, args=(chat_id,), daemon=True)
         worker.start()
 
 
 def _queue_group_media_repost(messages):
+    """Queue a media unit (single media or album) for reposting."""
     messages = sorted(messages, key=lambda item: item.message_id)
     if not messages:
         return
@@ -934,10 +1190,32 @@ def _queue_group_media_repost(messages):
 
 
 def _flush_group_media_album(album_key):
+    """
+    Timer callback when an album batch finishes settling.
+    Accurately verifies if it was a true album or a single media item.
+    """
     with _group_media_album_lock:
         batch = _group_media_album_batches.pop(album_key, None)
-    if batch:
-        _queue_group_media_repost(batch['messages'])
+    if not batch or not batch.get('messages'):
+        return
+
+    messages = batch['messages']
+    # If only 1 message arrived with this media_group_id, verify it as a single media!
+    if len(messages) == 1:
+        print(
+            f"[group-media-caption] album batch settled to 1 item; "
+            f"verified as single media chat={album_key[0]} message={messages[0].message_id}",
+            flush=True,
+        )
+    else:
+        print(
+            f"[group-media-caption] album batch settled with {len(messages)} items "
+            f"chat={album_key[0]} album={album_key[1]}",
+            flush=True,
+        )
+
+    _queue_group_media_repost(messages)
+
 
 def handle_configured_admin_group_media(message):
     print(
@@ -948,9 +1226,11 @@ def handle_configured_admin_group_media(message):
     )
     media_group_id = getattr(message, 'media_group_id', None)
     if not media_group_id:
+        # Standalone single media (no media_group_id)
         _queue_group_media_repost([message])
         return
 
+    # Message has media_group_id: accumulate with settle timer to collect true albums
     album_key = (message.chat.id, str(media_group_id))
     with _group_media_album_lock:
         batch = _group_media_album_batches.setdefault(album_key, {"messages": [], "timer": None})
@@ -963,3 +1243,13 @@ def handle_configured_admin_group_media(message):
         timer.daemon = True
         batch['timer'] = timer
         timer.start()
+
+    # Also extend the chat's repost batch timer so single and album media stay in sync
+    with _group_media_repost_queue_lock:
+        state = _group_media_repost_queues.get(message.chat.id)
+        if state and state.get('timer'):
+            state['timer'].cancel()
+            timer = Timer(GROUP_MEDIA_REPOST_SETTLE_SECONDS + GROUP_MEDIA_ALBUM_SETTLE_SECONDS, _flush_group_media_repost_batch, args=(message.chat.id,))
+            timer.daemon = True
+            state['timer'] = timer
+            timer.start()

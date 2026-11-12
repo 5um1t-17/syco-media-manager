@@ -44,12 +44,26 @@ _caption_preview_pending = {}
 _caption_preview_lock = threading.RLock()
 
 
+# In-memory caches to eliminate redundant remote DB lookups during high-volume bulk media bursts
+_caption_cache = {"value": None}
+_protection_cache = {}
+
+
 def get_caption():
     with db_lock:
-        setting = settings_collection.find_one({"_id": "media_caption"})
+        if _caption_cache["value"] is not None:
+            return _caption_cache["value"]
+        try:
+            setting = settings_collection.find_one({"_id": "media_caption"})
+        except Exception as exc:
+            print(f"[db] error reading media_caption from MongoDB: {exc}", flush=True)
+            return _caption_cache.get("value") or ""
+
     if not setting:
+        with db_lock:
+            _caption_cache["value"] = ""
         return ""
-    caption = setting["value"]
+    caption = setting.get("value", "")
     # Earlier builds HTML-escaped the admin's caption before saving it. Restore
     # recognized Telegram tags from those saved values so they render as rich
     # text instead of showing strings like &lt;b&gt; literally.
@@ -62,60 +76,109 @@ def get_caption():
         attributes = match.group(3).replace("&quot;", '"').replace("&#x27;", "'")
         return f"<{match.group(1)}{match.group(2)}{attributes}>"
 
-    return tag_pattern.sub(restore_tag, caption)
+    formatted_caption = tag_pattern.sub(restore_tag, caption)
+    with db_lock:
+        _caption_cache["value"] = formatted_caption
+    return formatted_caption
 
 
 def set_caption(caption):
     with db_lock:
-        settings_collection.update_one(
-            {"_id": "media_caption"},
-            {"$set": {"value": caption}},
-            upsert=True,
-        )
+        _caption_cache["value"] = caption
+        try:
+            settings_collection.update_one(
+                {"_id": "media_caption"},
+                {"$set": {"value": caption}},
+                upsert=True,
+            )
+        except Exception as exc:
+            print(f"[db] error saving media_caption to MongoDB: {exc}", flush=True)
+            raise
 
 
 def delete_caption():
     with db_lock:
-        settings_collection.delete_one({"_id": "media_caption"})
+        _caption_cache["value"] = ""
+        try:
+            settings_collection.delete_one({"_id": "media_caption"})
+        except Exception as exc:
+            print(f"[db] error deleting media_caption from MongoDB: {exc}", flush=True)
+            raise
 
 
 def get_protected_content(chat_id=None):
     if chat_id is not None:
         with db_lock:
-            setting = settings_collection.find_one({"_id": f"protected_content:{chat_id}"})
-        if setting:
-            return bool(setting["value"])
+            if chat_id in _protection_cache:
+                return _protection_cache[chat_id]
+            try:
+                setting = settings_collection.find_one({"_id": f"protected_content:{chat_id}"})
+                if setting:
+                    val = bool(setting.get("value", True))
+                    _protection_cache[chat_id] = val
+                    return val
+            except Exception as exc:
+                print(f"[db] error reading group protection for {chat_id}: {exc}", flush=True)
+                return True
+
     with db_lock:
-        setting = settings_collection.find_one({"_id": "protected_content"})
-    return bool(setting["value"]) if setting else True
+        if "global" in _protection_cache:
+            return _protection_cache["global"]
+        try:
+            setting = settings_collection.find_one({"_id": "protected_content"})
+            val = bool(setting["value"]) if setting else True
+            _protection_cache["global"] = val
+            return val
+        except Exception as exc:
+            print(f"[db] error reading global protection: {exc}", flush=True)
+            return True
 
 
 def set_protected_content(enabled):
     with db_lock:
-        settings_collection.update_one(
-            {"_id": "protected_content"},
-            {"$set": {"value": bool(enabled)}},
-            upsert=True,
-        )
+        _protection_cache["global"] = bool(enabled)
+        try:
+            settings_collection.update_one(
+                {"_id": "protected_content"},
+                {"$set": {"value": bool(enabled)}},
+                upsert=True,
+            )
+        except Exception as exc:
+            print(f"[db] error updating global protection: {exc}", flush=True)
+            raise
 
 
 def set_group_protected_content(chat_id, enabled):
     with db_lock:
-        settings_collection.update_one(
-            {"_id": f"protected_content:{chat_id}"},
-            {"$set": {"chat_id": int(chat_id), "value": bool(enabled)}},
-            upsert=True,
-        )
+        _protection_cache[chat_id] = bool(enabled)
+        try:
+            settings_collection.update_one(
+                {"_id": f"protected_content:{chat_id}"},
+                {"$set": {"chat_id": int(chat_id), "value": bool(enabled)}},
+                upsert=True,
+            )
+        except Exception as exc:
+            print(f"[db] error updating group protection for {chat_id}: {exc}", flush=True)
+            raise
 
 
 def reset_group_protected_content(chat_id):
     with db_lock:
-        settings_collection.delete_one({"_id": f"protected_content:{chat_id}"})
+        _protection_cache.pop(chat_id, None)
+        try:
+            settings_collection.delete_one({"_id": f"protected_content:{chat_id}"})
+        except Exception as exc:
+            print(f"[db] error resetting group protection for {chat_id}: {exc}", flush=True)
+            raise
 
 
 def has_group_protection_override(chat_id):
     with db_lock:
-        return settings_collection.find_one({"_id": f"protected_content:{chat_id}"}, {"_id": 1}) is not None
+        try:
+            return settings_collection.find_one({"_id": f"protected_content:{chat_id}"}, {"_id": 1}) is not None
+        except Exception as exc:
+            print(f"[db] error checking group protection override: {exc}", flush=True)
+            return False
 
 
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
@@ -497,4 +560,14 @@ group_media_caption.register_handlers()
 
 
 if __name__ == "__main__":
-    raise SystemExit("Start this app with 'python web.py' so Telegram can deliver updates by webhook.")
+    mode = os.getenv("BOT_MODE", "polling").strip().lower()
+    if mode == "webhook":
+        raise SystemExit("Start this app with 'python web.py' for production webhook mode.")
+    print("Starting bot in local polling mode (use 'python web.py' for production webhook)...", flush=True)
+    try:
+        bot.remove_webhook()
+        configure_command_menus()
+        print("Bot is listening for updates via polling...", flush=True)
+        bot.infinity_polling(skip_pending=True)
+    except Exception as exc:
+        raise SystemExit(f"Polling stopped: {exc}")

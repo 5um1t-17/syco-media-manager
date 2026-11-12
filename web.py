@@ -66,16 +66,23 @@ class HealthHandler(BaseHTTPRequestHandler):
 
 port = int(os.getenv("PORT", "10000"))
 server = ThreadingHTTPServer(("0.0.0.0", port), HealthHandler)
-public_url = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
+public_url = (
+    os.getenv("RENDER_EXTERNAL_URL", "").strip()
+    or os.getenv("PUBLIC_URL", "").strip()
+    or os.getenv("WEBHOOK_URL", "").strip()
+).rstrip("/")
 if not public_url:
-    raise RuntimeError("RENDER_EXTERNAL_URL is missing; deploy this webhook bot as a Render Web Service")
+    raise RuntimeError(
+        "Missing webhook public URL. Set RENDER_EXTERNAL_URL, PUBLIC_URL, or WEBHOOK_URL "
+        "in your hosting environment (e.g. Render, Railway, Fly.io, VPS)."
+    )
 webhook_url = f"{public_url}{WEBHOOK_PATH}"
 if not bot.bot.set_webhook(
     url=webhook_url,
     secret_token=WEBHOOK_SECRET,
     allowed_updates=util.update_types,
 ):
-    raise RuntimeError("Telegram rejected webhook setup; check the bot token and public Render URL")
+    raise RuntimeError(f"Telegram rejected webhook setup for {webhook_url}; check the bot token and public URL")
 print(f"Telegram webhook configured at {webhook_url}", flush=True)
 try:
     bot.configure_command_menus()
