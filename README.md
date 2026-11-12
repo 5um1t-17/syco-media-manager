@@ -21,7 +21,8 @@ A high-performance, fault-tolerant Telegram bot that automatically replaces and 
 - **Admin Commands**:
   - `/cc` — Reply to any reposted media to edit or reset its caption in place.
   - `/rs` — Reply to a protected media message to send a one-time forwardable copy.
-  - `/protection` — View or toggle protected content mode for the current group.
+  - `/sp` / `/sp_on` / `/sp_off` — Toggle the spoiler effect on photos, videos, and animations for the current group.
+  - `/protection` / `/protection_on` / `/protection_off` — View or toggle protected content mode for the current group.
   - `/setcap` / `/deletecap` — Set or delete the global media caption in private chat.
 
 ---

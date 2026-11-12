@@ -47,6 +47,7 @@ _caption_preview_lock = threading.RLock()
 # In-memory caches to eliminate redundant remote DB lookups during high-volume bulk media bursts
 _caption_cache = {"value": None}
 _protection_cache = {}
+_spoiler_cache = {}
 
 
 def get_caption():
@@ -181,6 +182,67 @@ def has_group_protection_override(chat_id):
             return False
 
 
+def get_spoiler_effect(chat_id=None):
+    if chat_id is not None:
+        with db_lock:
+            if chat_id in _spoiler_cache:
+                return _spoiler_cache[chat_id]
+            try:
+                setting = settings_collection.find_one({"_id": f"spoiler_effect:{chat_id}"})
+                if setting:
+                    val = bool(setting.get("value", True))
+                    _spoiler_cache[chat_id] = val
+                    return val
+            except Exception as exc:
+                print(f"[db] error reading group spoiler setting for {chat_id}: {exc}", flush=True)
+                return True
+
+    with db_lock:
+        if "global" in _spoiler_cache:
+            return _spoiler_cache["global"]
+        try:
+            setting = settings_collection.find_one({"_id": "spoiler_effect"})
+            val = bool(setting["value"]) if setting else True
+            _spoiler_cache["global"] = val
+            return val
+        except Exception as exc:
+            print(f"[db] error reading global spoiler setting: {exc}", flush=True)
+            return True
+
+
+def set_group_spoiler_effect(chat_id, enabled):
+    with db_lock:
+        _spoiler_cache[chat_id] = bool(enabled)
+        try:
+            settings_collection.update_one(
+                {"_id": f"spoiler_effect:{chat_id}"},
+                {"$set": {"chat_id": int(chat_id), "value": bool(enabled)}},
+                upsert=True,
+            )
+        except Exception as exc:
+            print(f"[db] error updating group spoiler setting for {chat_id}: {exc}", flush=True)
+            raise
+
+
+def reset_group_spoiler_effect(chat_id):
+    with db_lock:
+        _spoiler_cache.pop(chat_id, None)
+        try:
+            settings_collection.delete_one({"_id": f"spoiler_effect:{chat_id}"})
+        except Exception as exc:
+            print(f"[db] error resetting group spoiler setting for {chat_id}: {exc}", flush=True)
+            raise
+
+
+def has_group_spoiler_override(chat_id):
+    with db_lock:
+        try:
+            return settings_collection.find_one({"_id": f"spoiler_effect:{chat_id}"}, {"_id": 1}) is not None
+        except Exception as exc:
+            print(f"[db] error checking group spoiler override: {exc}", flush=True)
+            return False
+
+
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 # Keep the HTTP read timeout longer than Telegram's long-poll timeout. If they
 # are equal, normal network jitter can turn an empty long poll into a timeout.
@@ -308,7 +370,9 @@ def admin_help(message):
         "Reply to one of my media posts with /cc to set or replace its custom caption.\n"
         "Group admins can reply to a message with /rs to send a forwardable copy after confirmation.\n"
         "Tap <b>Set cap</b> to update the saved media caption or <b>Delete cap</b> to clear it. Protected content starts ON.\n"
-        "In a group, admins can use /protection on, /protection off, or /protection reset.",
+        "In a group, admins can use:\n"
+        "• /protection on, /protection off, or /protection reset\n"
+        "• /sp on (/sp_on), /sp off (/sp_off), or /sp reset",
         reply_markup=_main_menu(),
     )
 
@@ -518,6 +582,66 @@ def configure_group_protection(message):
     )
 
 
+def _reply_group_spoiler(message, text, vanish=False):
+    response = bot.reply_to(message, text)
+    if vanish:
+        for target_id in (getattr(message, "message_id", None), getattr(response, "message_id", None)):
+            if target_id is None:
+                continue
+            timer = threading.Timer(7, _delete_group_message, args=(message.chat.id, target_id))
+            timer.daemon = True
+            timer.start()
+    return response
+
+
+@bot.message_handler(
+    commands=["sp", "sp_on", "sp_off"],
+    func=lambda message: bool(message.chat and message.chat.type in ("group", "supergroup")),
+)
+@bot.channel_post_handler(commands=["sp", "sp_on", "sp_off"])
+def configure_group_spoiler(message):
+    if not group_media_caption._is_group_admin_media_sender(message):
+        _reply_group_spoiler(message, "Only a group admin can change this group's spoiler setting.")
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    command = parts[0].split("@", 1)[0].lstrip("/").lower() if parts else "sp"
+    if command == "sp_on":
+        action = "on"
+    elif command == "sp_off":
+        action = "off"
+    else:
+        action = parts[1].strip().lower() if len(parts) > 1 else ""
+    chat_id = message.chat.id
+    if action in ("on", "off"):
+        enabled = (action == "on")
+        set_group_spoiler_effect(chat_id, enabled)
+        status = "ON 🎭" if enabled else "OFF 👁️"
+        _reply_group_spoiler(
+            message,
+            f"Spoiler effect for this group is now {status}. This applies to new media reposts.",
+            vanish=True,
+        )
+        return
+    if action == "reset":
+        reset_group_spoiler_effect(chat_id)
+        status = "ON 🎭" if get_spoiler_effect(chat_id) else "OFF 👁️"
+        _reply_group_spoiler(message, f"This group now follows the default setting: spoiler effect {status}.")
+        return
+    if action:
+        _reply_group_spoiler(message, "Use /sp_on, /sp_off, or /sp reset.")
+        return
+
+    enabled = get_spoiler_effect(chat_id)
+    source = "group-specific setting" if has_group_spoiler_override(chat_id) else "global default"
+    status = "ON 🎭" if enabled else "OFF 👁️"
+    _reply_group_spoiler(
+        message,
+        f"Spoiler effect for this group: {status} ({source}).\n"
+        "Use /sp_on or /sp_off to change it, or /sp reset to use the global default.",
+    )
+
+
 def configure_command_menus():
     private_commands = [
         telebot.types.BotCommand("start", "Open the caption bot menu"),
@@ -529,6 +653,9 @@ def configure_command_menus():
         telebot.types.BotCommand("rs", "Confirm and resend a forwardable copy"),
         telebot.types.BotCommand("protection_on", "Protect new reposts in this group"),
         telebot.types.BotCommand("protection_off", "Allow forwarding of new reposts in this group"),
+        telebot.types.BotCommand("sp", "Spoiler effect; /sp_on or /sp_off to toggle"),
+        telebot.types.BotCommand("sp_on", "Enable spoiler overlay on group media"),
+        telebot.types.BotCommand("sp_off", "Disable spoiler overlay on group media"),
     ]
     bot.set_my_commands(private_commands, scope=telebot.types.BotCommandScopeAllPrivateChats())
     bot.set_my_commands(group_commands, scope=telebot.types.BotCommandScopeAllGroupChats())
@@ -538,6 +665,9 @@ def configure_command_menus():
             telebot.types.BotCommand("rs", "Confirm and resend a forwardable copy"),
             telebot.types.BotCommand("protection_on", "Protect new reposts in this group"),
             telebot.types.BotCommand("protection_off", "Allow forwarding of new reposts in this group"),
+            telebot.types.BotCommand("sp", "Spoiler effect; /sp_on or /sp_off to toggle"),
+            telebot.types.BotCommand("sp_on", "Enable spoiler overlay on group media"),
+            telebot.types.BotCommand("sp_off", "Disable spoiler overlay on group media"),
         ],
         scope=telebot.types.BotCommandScopeAllChatAdministrators(),
     )
@@ -555,6 +685,7 @@ group_media_caption.configure(
     get_caption=get_caption,
     schedule_delete=_schedule_delete,
     get_protected_content=get_protected_content,
+    get_spoiler_effect=get_spoiler_effect,
 )
 group_media_caption.register_handlers()
 

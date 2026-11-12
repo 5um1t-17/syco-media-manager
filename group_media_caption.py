@@ -44,15 +44,17 @@ bot = None
 GROUP_ANONYMOUS_BOT_ID = 1087968824
 caption_getter = lambda: ""
 protected_content_getter = lambda: True
+spoiler_effect_getter = lambda chat_id=None: True
 schedule_delete_fn = lambda chat_id, message_id, delay: None
 admin_reply_vanish_seconds = 90
 
-def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None):
-    global bot, GROUP_ANONYMOUS_BOT_ID, caption_getter, protected_content_getter, schedule_delete_fn, admin_reply_vanish_seconds
+def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None, get_spoiler_effect=None):
+    global bot, GROUP_ANONYMOUS_BOT_ID, caption_getter, protected_content_getter, schedule_delete_fn, admin_reply_vanish_seconds, spoiler_effect_getter
     bot = bot_client
     GROUP_ANONYMOUS_BOT_ID = anonymous_bot_id
     caption_getter = get_caption
     protected_content_getter = get_protected_content or (lambda: True)
+    spoiler_effect_getter = get_spoiler_effect or (lambda chat_id=None: True)
     schedule_delete_fn = schedule_delete
     admin_reply_vanish_seconds = reply_vanish_seconds
 
@@ -788,7 +790,8 @@ def _send_single_media_to_telegram(
         if parse_mode:
             kwargs['parse_mode'] = parse_mode
 
-    if use_spoiler and kind in ('photo', 'video', 'animation'):
+    spoiler_enabled = bool(spoiler_effect_getter(chat_id))
+    if use_spoiler and spoiler_enabled and kind in ('photo', 'video', 'animation'):
         kwargs['has_spoiler'] = True
 
     if kind == 'video' and use_cover:
@@ -954,6 +957,7 @@ def _repost_group_media(messages):
 
     # --- VERIFY: Multiple messages (album) ---
     album_protected = bool(protected_content_getter(chat_id))
+    album_spoiler = bool(spoiler_effect_getter(chat_id))
     album_thread_id = getattr(messages[0], 'message_thread_id', None)
 
     # Find the original caption from whichever message in the album holds it
@@ -1015,14 +1019,14 @@ def _repost_group_media(messages):
                 item_parse_mode = None
 
             if kind == 'photo':
-                media = InputMediaPhoto(file_id, caption=item_caption, parse_mode=item_parse_mode, has_spoiler=True)
+                media = InputMediaPhoto(file_id, caption=item_caption, parse_mode=item_parse_mode, has_spoiler=album_spoiler)
             elif kind == 'video':
                 # Omit cover in albums to prevent cover-related 400 Bad Request errors across Telegram versions
                 media = InputMediaVideo(
                     file_id,
                     caption=item_caption,
                     parse_mode=item_parse_mode,
-                    has_spoiler=True,
+                    has_spoiler=album_spoiler,
                 )
             elif kind == 'audio':
                 media = InputMediaAudio(file_id, caption=item_caption, parse_mode=item_parse_mode)
