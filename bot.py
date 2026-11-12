@@ -529,9 +529,14 @@ def _reply_group_protection(message, text, vanish=True):
 
 
 def _delete_group_message(chat_id, message_id):
+    if not message_id:
+        return
     try:
         bot.delete_message(chat_id, message_id)
     except Exception as exc:
+        err_msg = str(exc).lower()
+        if "message to delete not found" in err_msg or "message can't be deleted" in err_msg:
+            return
         print(f"[group-command] couldn't delete temporary message chat={chat_id} message={message_id}: {exc}", flush=True)
 
 

@@ -106,6 +106,10 @@ def _delete_message_now(chat_id, message_id):
     try:
         bot.delete_message(chat_id, message_id)
     except Exception as error:
+        err_msg = str(error).lower()
+        if "message to delete not found" in err_msg or "message can't be deleted" in err_msg:
+            # The message is already deleted (by admin, user, or earlier cleanup)
+            return
         print(f"[group-media-caption] couldn't delete workflow message chat={chat_id} message={message_id}: {error}", flush=True)
 
 
@@ -271,6 +275,7 @@ def handle_resend_command(message):
     with _resend_pending_lock:
         _resend_pending[token] = pending
     _delete_message_now(chat.id, command_id)
+    pending['command_message_id'] = None
     timer = Timer(300, _expire_resend_confirmation, args=(token, expires_at))
     timer.daemon = True
     timer.start()
@@ -344,8 +349,6 @@ def _has_pending_custom_caption(message):
         if pending and pending['expires_at'] <= time.monotonic():
             _custom_caption_pending.pop(key, None)
             pending = None
-    if pending and pending.get('prompt_message_id'):
-        _delete_message_now(message.chat.id, pending['prompt_message_id'])
     return pending is not None
 
 
