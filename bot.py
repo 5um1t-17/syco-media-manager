@@ -516,7 +516,7 @@ def reject_unauthorized_private_access(message):
     bot.reply_to(message, f"🚫 Not authorized. Contact the admin: {html.escape(CONTACT)}")
 
 
-def _reply_group_protection(message, text, vanish=False):
+def _reply_group_protection(message, text, vanish=True):
     response = bot.reply_to(message, text)
     if vanish:
         for target_id in (getattr(message, "message_id", None), getattr(response, "message_id", None)):
@@ -532,7 +532,7 @@ def _delete_group_message(chat_id, message_id):
     try:
         bot.delete_message(chat_id, message_id)
     except Exception as exc:
-        print(f"[group-protection] couldn't delete temporary message chat={chat_id} message={message_id}: {exc}", flush=True)
+        print(f"[group-command] couldn't delete temporary message chat={chat_id} message={message_id}: {exc}", flush=True)
 
 
 @bot.message_handler(
@@ -541,7 +541,7 @@ def _delete_group_message(chat_id, message_id):
 )
 def configure_group_protection(message):
     if not group_media_caption._is_group_admin_media_sender(message):
-        _reply_group_protection(message, "Only a group admin can change this group's protection setting.")
+        _reply_group_protection(message, "Only a group admin can change this group's protection setting.", vanish=True)
         return
 
     parts = (message.text or "").split(maxsplit=1)
@@ -566,10 +566,10 @@ def configure_group_protection(message):
     if action == "reset":
         reset_group_protected_content(chat_id)
         status = "ON 🔒" if get_protected_content(chat_id) else "OFF 🔓"
-        _reply_group_protection(message, f"This group now follows the default setting: protected content {status}.")
+        _reply_group_protection(message, f"This group now follows the default setting: protected content {status}.", vanish=True)
         return
     if action:
-        _reply_group_protection(message, "Use /protection_on, /protection_off, or /protection reset.")
+        _reply_group_protection(message, "Use /protection_on, /protection_off, or /protection reset.", vanish=True)
         return
 
     enabled = get_protected_content(chat_id)
@@ -579,10 +579,11 @@ def configure_group_protection(message):
         message,
         f"Protected content for this group: {status} ({source}).\n"
         "Use /protection_on or /protection_off to change it, or /protection reset to use the global default.",
+        vanish=True,
     )
 
 
-def _reply_group_spoiler(message, text, vanish=False):
+def _reply_group_spoiler(message, text, vanish=True):
     response = bot.reply_to(message, text)
     if vanish:
         for target_id in (getattr(message, "message_id", None), getattr(response, "message_id", None)):
@@ -601,7 +602,7 @@ def _reply_group_spoiler(message, text, vanish=False):
 @bot.channel_post_handler(commands=["sp", "sp_on", "sp_off"])
 def configure_group_spoiler(message):
     if not group_media_caption._is_group_admin_media_sender(message):
-        _reply_group_spoiler(message, "Only a group admin can change this group's spoiler setting.")
+        _reply_group_spoiler(message, "Only a group admin can change this group's spoiler setting.", vanish=True)
         return
 
     parts = (message.text or "").split(maxsplit=1)
@@ -626,10 +627,10 @@ def configure_group_spoiler(message):
     if action == "reset":
         reset_group_spoiler_effect(chat_id)
         status = "ON 🎭" if get_spoiler_effect(chat_id) else "OFF 👁️"
-        _reply_group_spoiler(message, f"This group now follows the default setting: spoiler effect {status}.")
+        _reply_group_spoiler(message, f"This group now follows the default setting: spoiler effect {status}.", vanish=True)
         return
     if action:
-        _reply_group_spoiler(message, "Use /sp_on, /sp_off, or /sp reset.")
+        _reply_group_spoiler(message, "Use /sp_on, /sp_off, or /sp reset.", vanish=True)
         return
 
     enabled = get_spoiler_effect(chat_id)
@@ -639,6 +640,7 @@ def configure_group_spoiler(message):
         message,
         f"Spoiler effect for this group: {status} ({source}).\n"
         "Use /sp_on or /sp_off to change it, or /sp reset to use the global default.",
+        vanish=True,
     )
 
 
