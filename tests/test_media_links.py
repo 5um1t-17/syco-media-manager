@@ -37,12 +37,29 @@ class MediaLinksTests(unittest.TestCase):
         self.assertEqual(kwargs['reply_markup'].keyboard[0][0].url, 'https://example.com')
         self.bot.delete_message.assert_called_once_with(-123, 10)
 
+    def test_styled_links_reach_media_buttons(self):
+        self.bot.send_photo.return_value = photo(20)
+        caption = '<a href="https://example.com" style="danger">Report</a>'
+        self.assertTrue(media._process_single_media_with_retries(-123, photo(10), caption))
+        button = self.bot.send_photo.call_args.kwargs['reply_markup'].keyboard[0][0]
+        self.assertEqual(button.to_dict(), {'text': 'Report', 'url': 'https://example.com', 'style': 'danger'})
+
+    def test_album_styles_are_removed_from_caption_and_kept_on_buttons(self):
+        media.caption_getter.return_value = '<a href="https://example.com" style="danger">Report</a>'
+        self.bot.send_media_group.return_value = [photo(20, 'new-album'), photo(21, 'new-album')]
+        self.bot.send_message.return_value = SimpleNamespace(message_id=22)
+        media._repost_group_media([photo(10, 'old-album'), photo(11, 'old-album')])
+        sent_media = self.bot.send_media_group.call_args.args[1]
+        self.assertEqual(sent_media[0].caption, '<a href="https://example.com">Report</a>')
+        button = self.bot.send_message.call_args.kwargs['reply_markup'].keyboard[0][0]
+        self.assertEqual(button.style, 'danger')
+
     def test_album_buttons_are_a_reply_and_caption_is_updated(self):
         self.bot.send_media_group.return_value = [photo(20, 'new-album'), photo(21, 'new-album')]
         self.bot.send_message.return_value = SimpleNamespace(message_id=22)
         media._repost_group_media([photo(10, 'old-album'), photo(11, 'old-album')])
         self.assertEqual(self.bot.send_message.call_args.kwargs['reply_to_message_id'], 20)
-        self.save_album_reply.assert_called_once_with(-123, 'new-album', 22, [('💬 Contact', 'https://example.com')])
+        self.save_album_reply.assert_called_once_with(-123, 'new-album', 22, [('💬 Contact', 'https://example.com', 'success')])
         self.bot.edit_message_caption.assert_called_once_with('News', chat_id=-123, message_id=20, parse_mode='HTML')
         self.assertEqual(self.bot.delete_message.call_count, 2)
 
@@ -84,7 +101,7 @@ class MediaLinksTests(unittest.TestCase):
         source.reply_markup = types.InlineKeyboardMarkup.de_json({
             'inline_keyboard': [[{'text': 'Existing', 'url': 'https://example.net'}]],
         })
-        self.assertEqual(media._message_url_buttons(source), [('Existing', 'https://example.net')])
+        self.assertEqual(media._message_url_buttons(source), [('Existing', 'https://example.net', 'success')])
 
     def test_album_resend_uses_saved_custom_buttons(self):
         source = photo(10, 'album')
@@ -101,7 +118,7 @@ class MediaLinksTests(unittest.TestCase):
         media.album_link_message_getter.return_value = {'message_id': 22}
         media._edit_caption_with_links(-123, 20, 'New\n<a href="https://example.org">Site</a>', 'album')
         self.bot.edit_message_reply_markup.assert_called_once()
-        self.save_album_reply.assert_called_once_with(-123, 'album', 22, [('Site', 'https://example.org')])
+        self.save_album_reply.assert_called_once_with(-123, 'album', 22, [('Site', 'https://example.org', 'success')])
         self.assertEqual(self.bot.edit_message_caption.call_args.args[0], 'New')
 
 

@@ -11,7 +11,7 @@ from telebot import apihelper
 from pymongo import MongoClient
 
 import group_media_caption
-from caption_links import split_caption_links
+from caption_links import link_button, split_caption_links, telegram_caption_html
 
 
 def _env_admin_ids():
@@ -344,8 +344,8 @@ def _cancel_menu():
 
 def _caption_preview_menu(token, links=()):
     markup = telebot.types.InlineKeyboardMarkup()
-    for label, url in links:
-        markup.row(telebot.types.InlineKeyboardButton(label, url=url))
+    for link in links:
+        markup.row(link_button(link))
     markup.row(
         telebot.types.InlineKeyboardButton("✅ Save caption", callback_data=f"caption:confirm:{token}"),
         telebot.types.InlineKeyboardButton("Cancel", callback_data=f"caption:discard:{token}"),
@@ -461,7 +461,7 @@ def handle_caption_button(call):
 
     if call.data == "caption:set":
         bot.set_state(user.id, "awaiting_media_caption", message.chat.id)
-        current = get_caption() or "<i>No caption is set yet.</i>"
+        current = telegram_caption_html(get_caption()) or "<i>No caption is set yet.</i>"
         bot.answer_callback_query(call.id)
         bot.send_message(
             message.chat.id,
@@ -491,7 +491,7 @@ def begin_caption_update(message):
                 return
             _show_caption_preview(message.from_user.id, message.chat.id, _caption_markup(text))
             return
-    current = get_caption() or "<i>No caption is set yet.</i>"
+    current = telegram_caption_html(get_caption()) or "<i>No caption is set yet.</i>"
     bot.set_state(message.from_user.id, "awaiting_media_caption", message.chat.id)
     bot.send_message(
         message.chat.id,
@@ -503,7 +503,7 @@ def begin_caption_update(message):
 
 @bot.message_handler(commands=["getmediacaption"], func=_admin_private)
 def show_caption(message):
-    caption = get_caption()
+    caption = telegram_caption_html(get_caption())
     bot.reply_to(message, caption or "No media caption is set.", reply_markup=_main_menu())
 
 

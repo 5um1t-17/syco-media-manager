@@ -1,6 +1,6 @@
 import unittest
 
-from caption_links import link_keyboard, split_caption_links
+from caption_links import link_keyboard, split_caption_links, telegram_caption_html
 
 
 class CaptionLinksTests(unittest.TestCase):
@@ -8,14 +8,25 @@ class CaptionLinksTests(unittest.TestCase):
         caption = '<b>Weekly videos</b>\n<a href="https://example.com/?a=1&amp;b=2">💬 <i>Contact</i></a>\n<a href="tg://resolve?domain=test">Channel</a>'
         display, links = split_caption_links(caption)
         self.assertEqual(display, '<b>Weekly videos</b>')
-        self.assertEqual(links, [('💬 Contact', 'https://example.com/?a=1&b=2'), ('Channel', 'tg://resolve?domain=test')])
+        self.assertEqual(links, [('💬 Contact', 'https://example.com/?a=1&b=2', 'success'), ('Channel', 'tg://resolve?domain=test', 'success')])
         markup = link_keyboard(links)
         self.assertEqual(markup.keyboard[0][0].text, '💬 Contact')
         self.assertEqual(markup.keyboard[1][0].url, 'tg://resolve?domain=test')
+        self.assertEqual(markup.keyboard[0][0].style, 'success')
 
     def test_only_link_leaves_no_caption(self):
         self.assertEqual(split_caption_links('<b><a href="https://example.com">Contact</a></b>'),
-                         ('', [('Contact', 'https://example.com')]))
+                         ('', [('Contact', 'https://example.com', 'success')]))
+
+    def test_explicit_colors_and_telegram_html(self):
+        caption = '<a href="https://example.com" style="success">Join</a>\n<a style="danger" href="https://example.org/?a=1&amp;b=2">Report</a>'
+        display, links = split_caption_links(caption)
+        self.assertEqual(display, '')
+        keyboard = link_keyboard(links)
+        self.assertEqual([row[0].style for row in keyboard.keyboard], ['success', 'danger'])
+        self.assertEqual(keyboard.to_dict()['inline_keyboard'][1][0]['style'], 'danger')
+        self.assertEqual(telegram_caption_html(caption),
+                         '<a href="https://example.com">Join</a>\n<a href="https://example.org/?a=1&amp;b=2">Report</a>')
 
     def test_unsupported_or_incomplete_links_stay_in_caption(self):
         for caption in ('<a href="mailto:a@example.com">Email</a>',

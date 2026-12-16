@@ -1,10 +1,30 @@
 """Convert Telegram HTML caption anchors into inline URL buttons."""
 
 from html.parser import HTMLParser
+from html import escape
 import re
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+
+class CaptionLink(NamedTuple):
+    label: str
+    url: str
+    style: str = 'success'
+
+
+def normalize_link(link):
+    """Accept both current links and older stored (label, URL) pairs."""
+    label, url = link[:2]
+    style = link[2] if len(link) > 2 else 'success'
+    return CaptionLink(label, url, style if style in ('success', 'danger') else 'success')
+
+
+def link_button(link):
+    label, url, style = normalize_link(link)
+    return InlineKeyboardButton(label, url=url, style=style)
 
 
 def _button_url(value):
@@ -36,6 +56,7 @@ class _AnchorFinder(HTMLParser):
                 self.line_offsets.append(index + 1)
         self.open_anchor = None
         self.anchors = []
+        self.tag_replacements = []
 
     def _position(self):
         line, column = self.getpos()
@@ -44,13 +65,19 @@ class _AnchorFinder(HTMLParser):
     def handle_starttag(self, tag, attrs):
         if tag != 'a':
             return
+        attributes = dict(attrs)
+        start = self._position()
+        if 'style' in attributes:
+            # The style belongs to the button and is not a Telegram HTML attribute.
+            url = attributes.get('href')
+            replacement = f'<a href="{escape(url, quote=True)}">' if url else '<a>'
+            self.tag_replacements.append((start, start + len(self.get_starttag_text()), replacement))
         if self.open_anchor is not None:
             # Nested anchors are invalid HTML. Leave them in the caption.
             self.open_anchor = None
             return
-        url = dict(attrs).get('href')
-        start = self._position()
-        self.open_anchor = (start, start + len(self.get_starttag_text()), url)
+        url = attributes.get('href')
+        self.open_anchor = (start, start + len(self.get_starttag_text()), url, attributes.get('style'))
 
     def handle_startendtag(self, tag, attrs):
         pass
@@ -58,7 +85,7 @@ class _AnchorFinder(HTMLParser):
     def handle_endtag(self, tag):
         if tag != 'a' or self.open_anchor is None:
             return
-        start, content_start, url = self.open_anchor
+        start, content_start, url, style = self.open_anchor
         self.open_anchor = None
         end_start = self._position()
         end = self.source.find('>', end_start) + 1
@@ -69,11 +96,23 @@ class _AnchorFinder(HTMLParser):
         label_parser.close()
         label = ' '.join(''.join(label_parser.parts).split())
         if label:
-            self.anchors.append((start, end, label, url))
+            link = normalize_link((label, url, (style or '').strip().lower()))
+            self.anchors.append((start, end, link))
+
+
+def telegram_caption_html(caption_html):
+    """Remove button-only style attributes before sending HTML to Telegram."""
+    source = caption_html or ''
+    parser = _AnchorFinder(source)
+    parser.feed(source)
+    parser.close()
+    for start, end, replacement in reversed(parser.tag_replacements):
+        source = source[:start] + replacement + source[end:]
+    return source
 
 
 def split_caption_links(caption_html):
-    """Return caption HTML without convertible anchors and ordered (label, URL) pairs."""
+    """Return caption HTML without convertible anchors and ordered styled links."""
     source = caption_html or ''
     parser = _AnchorFinder(source)
     parser.feed(source)
@@ -81,13 +120,13 @@ def split_caption_links(caption_html):
     # Telegram limits an inline keyboard to 100 buttons. Keep extra links in the caption.
     anchors = parser.anchors[:100]
     if not anchors:
-        return source, []
+        return telegram_caption_html(source), []
     parts = []
     links = []
     previous = 0
-    for start, end, label, url in anchors:
+    for start, end, link in anchors:
         parts.append(source[previous:start])
-        links.append((label, url))
+        links.append(link)
         previous = end
     parts.append(source[previous:])
     remaining = ''.join(parts).strip()
@@ -99,7 +138,7 @@ def split_caption_links(caption_html):
             break
         remaining = cleaned
     remaining = re.sub(r'\n[ \t]*\n(?:[ \t]*\n)+', '\n\n', remaining).strip()
-    return remaining, links
+    return telegram_caption_html(remaining), links
 
 
 def link_keyboard(links):
@@ -107,6 +146,6 @@ def link_keyboard(links):
     if not links:
         return None
     markup = InlineKeyboardMarkup()
-    for label, url in links[:100]:
-        markup.row(InlineKeyboardButton(label, url=url))
+    for link in links[:100]:
+        markup.row(link_button(link))
     return markup

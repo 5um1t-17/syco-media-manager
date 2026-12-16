@@ -34,10 +34,11 @@ In a private chat with the bot, use `/setcap` and enter a caption such as
 
 ```html
 New videos every week
-<a href="https://t.me/your_contact">💬 Contact</a>
+<a href="https://t.me/your_contact" style="success">💬 Contact</a>
+<a href="https://t.me/your_support" style="danger">🚩 Report</a>
 ```
 
-The media will show `New videos every week` with a **💬 Contact** button below it. Multiple links become buttons in their original order. Telegram-formatted text links and `http`, `https`, or `tg://` anchor URLs are supported. Other links remain in the caption.
+The media will show `New videos every week` with green **💬 Contact** and red **🚩 Report** buttons below it. The bot uses green `success` by default. Set `style="danger"` for red or `style="success"` for green. Multiple links become buttons in their original order. Telegram-formatted text links and `http`, `https`, or `tg://` anchor URLs are supported. Other links remain in the caption.
 
 Telegram does not support inline keyboards on albums. For an album, the bot sends the buttons in a reply to the first item. If that reply cannot be sent, the links remain in the album caption.
 

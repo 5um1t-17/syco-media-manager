@@ -12,7 +12,7 @@ from threading import Lock, RLock, Thread, Timer
 
 import telebot
 from telebot.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
-from caption_links import link_keyboard, split_caption_links
+from caption_links import link_keyboard, normalize_link, split_caption_links, telegram_caption_html
 
 GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 1.2
 GROUP_MEDIA_REPOST_SETTLE_SECONDS = 1.5
@@ -148,9 +148,11 @@ def _merge_links(*groups):
     links = []
     seen = set()
     for group in groups:
-        for label, url in group:
+        for item in group:
+            link = normalize_link(item)
+            url = link.url
             if url not in seen and len(links) < 100:
-                links.append((label, url))
+                links.append(link)
                 seen.add(url)
     return links
 
@@ -158,7 +160,7 @@ def _merge_links(*groups):
 def _message_url_buttons(message):
     markup = getattr(message, 'reply_markup', None)
     return [
-        (button.text, button.url)
+        normalize_link((button.text, button.url, getattr(button, 'style', None)))
         for row in getattr(markup, 'keyboard', []) or []
         for button in row if getattr(button, 'url', None)
     ]
@@ -204,7 +206,7 @@ def _edit_caption_with_links(chat_id, message_id, caption_html, media_group_id=N
     if media_group_id:
         # Keep the original links available if Telegram cannot send the button reply.
         try:
-            bot.edit_message_caption(caption_html, chat_id=chat_id, message_id=message_id, parse_mode='HTML')
+            bot.edit_message_caption(telegram_caption_html(caption_html), chat_id=chat_id, message_id=message_id, parse_mode='HTML')
         except Exception as error:
             if 'message is not modified' not in str(error).lower():
                 raise
@@ -987,7 +989,7 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
             # Automatic adaptive recoveries on subsequent attempts:
             if links and any(term in err_str for term in ('button_url_invalid', 'reply_markup_invalid', 'buttons are invalid')):
                 # Keep links in the caption if Telegram rejects a keyboard URL.
-                caption_to_send = caption_html
+                caption_to_send = telegram_caption_html(caption_html)
                 parse_mode = 'HTML'
                 links = []
             elif _is_html_entity_error(e):
@@ -1133,7 +1135,7 @@ def _repost_group_media(messages):
             # ONLY the very first item (chunk_idx == 0 and item_idx == 0) receives the caption!
             # Applying caption to subsequent items causes Telegram to reject the entire media group.
             if chunk_idx == 0 and item_idx == 0:
-                item_caption = album_caption
+                item_caption = telegram_caption_html(album_caption)
                 item_parse_mode = 'HTML'
             else:
                 item_caption = None
