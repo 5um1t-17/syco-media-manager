@@ -13,7 +13,7 @@ from threading import Lock, RLock, Thread, Timer
 
 import telebot
 from telebot.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
-from caption_links import caption_rich_text, link_keyboard, normalize_link, rich_button_blocks, rich_text_to_html, split_caption_links, telegram_caption_html
+from caption_links import caption_rich_text, link_keyboard, normalize_link, rich_button_blocks, rich_text_to_html, set_caption_button_style, split_caption_links, telegram_caption_html
 
 GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 1.2
 GROUP_MEDIA_REPOST_SETTLE_SECONDS = 1.5
@@ -40,6 +40,8 @@ _resend_pending = {}
 _resend_pending_lock = Lock()
 _last_reaction_by_chat = {}
 _last_reaction_lock = Lock()
+_last_button_style_by_chat = {}
+_button_style_lock = RLock()
 REACTION_EMOJIS = ('🔥', '⚡', '💋', '❤‍🔥')
 REACTION_INTERVAL_SECONDS = 1.1
 bot = None
@@ -50,11 +52,13 @@ spoiler_effect_getter = lambda chat_id=None: True
 schedule_delete_fn = lambda chat_id, message_id, delay: None
 album_link_message_getter = lambda chat_id, media_group_id: None
 album_link_message_setter = lambda chat_id, media_group_id, message_id, links=(): None
+caption_button_style_getter = lambda chat_id: None
+caption_button_style_setter = lambda chat_id, style: None
 admin_reply_vanish_seconds = 90
 
-def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None, get_spoiler_effect=None, get_album_link_message=None, set_album_link_message=None):
+def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None, get_spoiler_effect=None, get_album_link_message=None, set_album_link_message=None, get_button_style=None, set_button_style=None):
     global bot, GROUP_ANONYMOUS_BOT_ID, caption_getter, protected_content_getter, schedule_delete_fn, admin_reply_vanish_seconds, spoiler_effect_getter
-    global album_link_message_getter, album_link_message_setter
+    global album_link_message_getter, album_link_message_setter, caption_button_style_getter, caption_button_style_setter
     bot = bot_client
     GROUP_ANONYMOUS_BOT_ID = anonymous_bot_id
     caption_getter = get_caption
@@ -64,6 +68,8 @@ def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_
     admin_reply_vanish_seconds = reply_vanish_seconds
     album_link_message_getter = get_album_link_message or (lambda chat_id, media_group_id: None)
     album_link_message_setter = set_album_link_message or (lambda chat_id, media_group_id, message_id, links=(): None)
+    caption_button_style_getter = get_button_style or (lambda chat_id: None)
+    caption_button_style_setter = set_button_style or (lambda chat_id, style: None)
 
 def register_handlers():
     media_types = ['photo', 'video', 'document', 'audio', 'animation', 'voice']
@@ -156,6 +162,39 @@ def _merge_links(*groups):
                 links.append(link)
                 seen.add(url)
     return links
+
+
+def _next_button_style(chat_id):
+    with _button_style_lock:
+        previous = _last_button_style_by_chat.get(chat_id)
+    if previous not in ('success', 'danger'):
+        try:
+            previous = caption_button_style_getter(chat_id)
+        except Exception as error:
+            print(f"[caption-style] couldn't read previous button style chat={chat_id}: {error}", flush=True)
+        if previous not in ('success', 'danger'):
+            previous = None
+        with _button_style_lock:
+            previous = _last_button_style_by_chat.setdefault(chat_id, previous)
+    return 'danger' if previous == 'success' else 'success'
+
+
+def _remember_button_style(chat_id, style):
+    with _button_style_lock:
+        _last_button_style_by_chat[chat_id] = style
+    try:
+        caption_button_style_setter(chat_id, style)
+    except Exception as error:
+        print(f"[caption-style] couldn't save button style chat={chat_id}: {error}", flush=True)
+
+
+def _style_caption_links(caption_html, links, style):
+    styled_html = set_caption_button_style(caption_html, style)
+    styled_links = [
+        normalize_link((link.label, link.url, style))
+        for link in (normalize_link(item) for item in links)
+    ]
+    return styled_html, styled_links
 
 
 def _message_url_buttons(message):
@@ -306,6 +345,9 @@ def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True,
 
 
 def _send_rich_media(chat_id, message, kind, file_id, caption_html, links, protect_content=None, reply_to_source=True):
+    button_style = _next_button_style(chat_id) if links else None
+    if button_style:
+        caption_html, links = _style_caption_links(caption_html, links, button_style)
     blocks = [_rich_media_block(message, kind, file_id, caption_html)]
     caption_block = _rich_caption_block(caption_html)
     if caption_block is not None:
@@ -324,10 +366,16 @@ def _send_rich_media(chat_id, message, kind, file_id, caption_html, links, prote
             message_id=replied_message.message_id, allow_sending_without_reply=True,
         )
     _wait_for_group_repost_slot(chat_id)
-    return _send_with_flood_retry(chat_id, bot.send_rich_message, chat_id, rich_message, **kwargs)
+    result = _send_with_flood_retry(chat_id, bot.send_rich_message, chat_id, rich_message, **kwargs)
+    if button_style:
+        _remember_button_style(chat_id, button_style)
+    return result
 
 
 def _send_rich_album(chat_id, messages, caption_html, links, protect_content, spoiler_enabled):
+    button_style = _next_button_style(chat_id) if links else None
+    if button_style:
+        caption_html, links = _style_caption_links(caption_html, links, button_style)
     button_links = _button_links_outside_caption(caption_html, links)
     media_items = []
     for index, message in enumerate(messages):
@@ -369,7 +417,10 @@ def _send_rich_album(chat_id, messages, caption_html, links, protect_content, sp
             message_id=replied_message.message_id, allow_sending_without_reply=True,
         )
     _wait_for_group_repost_slot(chat_id)
-    return _send_with_flood_retry(chat_id, bot.send_rich_message, chat_id, rich_message, **kwargs)
+    result = _send_with_flood_retry(chat_id, bot.send_rich_message, chat_id, rich_message, **kwargs)
+    if button_style:
+        _remember_button_style(chat_id, button_style)
+    return result
 
 
 def _sync_album_link_message(chat_id, media_group_id, target_id, links, thread_id=None, protected=None):

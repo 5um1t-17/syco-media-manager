@@ -16,6 +16,8 @@ def photo(message_id, group_id=None):
 
 class MediaLinksTests(unittest.TestCase):
     def setUp(self):
+        with media._button_style_lock:
+            media._last_button_style_by_chat.clear()
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
         self.bot = MagicMock()
@@ -67,8 +69,36 @@ class MediaLinksTests(unittest.TestCase):
         button = self.rich_caption_buttons(self.rich_payload())[0]
         self.assertEqual(button, {
             'text': '\U0001d445\U0001d452\U0001d45d\U0001d45c\U0001d45f\U0001d461',
-            'style': 'danger', 'url': 'https://example.com',
+            'style': 'success', 'url': 'https://example.com',
         })
+
+    def test_button_style_alternates_for_each_successful_post(self):
+        self.bot.send_rich_message.return_value = photo(20)
+        caption = '<a href="https://example.com" style="danger">Contact</a>'
+        links = media.split_caption_links(caption)[1]
+        media._send_rich_media(-123, photo(10), 'photo', 'file-10', caption, links)
+        first_payload = self.bot.send_rich_message.call_args.args[1].to_dict()
+        first_style = self.rich_caption_buttons(first_payload)[0]['style']
+
+        media._send_rich_media(-123, photo(11), 'photo', 'file-11', caption, links)
+        second_payload = self.bot.send_rich_message.call_args.args[1].to_dict()
+        second_style = self.rich_caption_buttons(second_payload)[0]['style']
+
+        self.assertEqual((first_style, second_style), ('success', 'danger'))
+
+    def test_button_style_continues_from_saved_chat_state(self):
+        self.bot.send_rich_message.return_value = photo(20)
+        style_getter = self.stack.enter_context(patch.object(media, 'caption_button_style_getter', return_value='success'))
+        style_setter = self.stack.enter_context(patch.object(media, 'caption_button_style_setter'))
+        caption = '<a href="https://example.com">Contact</a>'
+        links = media.split_caption_links(caption)[1]
+
+        media._send_rich_media(-123, photo(10), 'photo', 'file-10', caption, links)
+
+        payload = self.rich_payload()
+        self.assertEqual(self.rich_caption_buttons(payload)[0]['style'], 'danger')
+        style_getter.assert_called_once_with(-123)
+        style_setter.assert_called_once_with(-123, 'danger')
 
     def test_italic_by_caption_keeps_button_inline_after_by(self):
         self.bot.send_rich_message.return_value = photo(20)
@@ -99,7 +129,7 @@ class MediaLinksTests(unittest.TestCase):
         payload = self.rich_payload()
         self.assertEqual(payload['blocks'][0]['type'], 'collage')
         button = self.rich_caption_buttons(payload, 1)[0]
-        self.assertEqual(button['style'], 'danger')
+        self.assertEqual(button['style'], 'success')
         self.assertEqual(button['text'],
                          '\U0001d445\U0001d452\U0001d45d\U0001d45c\U0001d45f\U0001d461')
 
@@ -173,7 +203,7 @@ class MediaLinksTests(unittest.TestCase):
         self.assertEqual(payload['blocks'][0]['photo']['media'], 'file-10')
         self.assertTrue(self.rich_caption_text(payload)[0].startswith('News'))
         buttons = payload['blocks'][2]['buttons']
-        self.assertEqual(buttons[0]['style'], 'danger')
+        self.assertEqual(buttons[0]['style'], 'success')
         self.assertEqual(buttons[0]['text'], '\U0001d436\U0001d462\U0001d460\U0001d461\U0001d45c\U0001d45a')
         self.assertEqual(buttons[-1]['url'], 'https://example.com')
 

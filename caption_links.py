@@ -192,6 +192,50 @@ def _button_url(value):
         return False
 
 
+class _ButtonStyleSetter(HTMLParser):
+    def __init__(self, source, style):
+        super().__init__(convert_charrefs=False)
+        self.source = source
+        self.style = style
+        self.line_offsets = [0]
+        for index, character in enumerate(source):
+            if character == '\n':
+                self.line_offsets.append(index + 1)
+        self.replacements = []
+
+    def _position(self):
+        line, column = self.getpos()
+        return self.line_offsets[line - 1] + column
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != 'a' or not _button_url(dict(attrs).get('href')):
+            return
+        start = self._position()
+        end = start + len(self.get_starttag_text())
+        attributes = [(key, value) for key, value in attrs if key.lower() != 'style']
+        attributes.append(('style', self.style))
+        replacement = '<a' + ''.join(
+            f' {key}="{escape(value or "", quote=True)}"' for key, value in attributes
+        ) + '>'
+        self.replacements.append((start, end, replacement))
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+
+
+def set_caption_button_style(caption_html, style):
+    """Apply one button style to every convertible link in caption HTML."""
+    source = caption_html or ''
+    if style not in ('success', 'danger'):
+        return source
+    parser = _ButtonStyleSetter(source, style)
+    parser.feed(source)
+    parser.close()
+    for start, end, replacement in reversed(parser.replacements):
+        source = source[:start] + replacement + source[end:]
+    return source
+
+
 class _VisibleText(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)

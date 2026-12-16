@@ -132,6 +132,30 @@ def set_album_link_message(chat_id, media_group_id, message_id, links=()):
         print(f"[db] error saving album link reply: {exc}", flush=True)
 
 
+def get_caption_button_style(chat_id):
+    """Read the previous alternating button style so it survives restarts."""
+    try:
+        setting = settings_collection.find_one({"_id": f"caption_button_style:{chat_id}"})
+        style = setting.get("value") if setting else None
+        return style if style in ("success", "danger") else None
+    except Exception as exc:
+        print(f"[db] error reading caption button style for {chat_id}: {exc}", flush=True)
+        return None
+
+
+def set_caption_button_style(chat_id, style):
+    if style not in ("success", "danger"):
+        return
+    try:
+        settings_collection.update_one(
+            {"_id": f"caption_button_style:{chat_id}"},
+            {"$set": {"value": style}},
+            upsert=True,
+        )
+    except Exception as exc:
+        print(f"[db] error saving caption button style for {chat_id}: {exc}", flush=True)
+
+
 def get_protected_content(chat_id=None):
     if chat_id is not None:
         with db_lock:
@@ -723,6 +747,8 @@ group_media_caption.configure(
     get_spoiler_effect=get_spoiler_effect,
     get_album_link_message=get_album_link_message,
     set_album_link_message=set_album_link_message,
+    get_button_style=get_caption_button_style,
+    set_button_style=set_caption_button_style,
 )
 group_media_caption.register_handlers()
 

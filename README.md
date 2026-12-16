@@ -34,11 +34,11 @@ In a private chat with the bot, use `/setcap` and enter a caption such as
 
 ```html
 New videos every week
-<a href="https://t.me/your_contact" style="success">💬 Contact</a>
-<a href="https://t.me/your_support" style="danger">🚩 Report</a>
+<a href="https://t.me/your_contact">💬 Contact</a>
+<a href="https://t.me/your_support">🚩 Report</a>
 ```
 
-The media keeps caption links inline at their original positions as compact Telegram Rich Message buttons. Button labels use italic letter forms. The bot uses green `success` by default. Set `style="danger"` for red or `style="success"` for green. Multiple links stay in their original order. Telegram-formatted text links and `http`, `https`, or `tg://` anchor URLs are supported. Other links remain in the caption.
+The media keeps caption links inline at their original positions as compact Telegram Rich Message buttons. Button labels use italic letter forms. Button colors alternate by chat on each successful post that has buttons, starting with green `success`, then red `danger`. The last color is saved in MongoDB, so the sequence continues after a restart. Multiple links in one post use the same color and stay in their original order. Telegram-formatted text links and `http`, `https`, or `tg://` anchor URLs are supported. Other links remain in the caption.
 
 ---
 
