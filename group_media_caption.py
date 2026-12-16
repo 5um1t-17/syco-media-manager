@@ -229,23 +229,23 @@ def _rebuild_rich_media_block(block, caption_html=None):
 
 
 def _edit_rich_media_caption(chat_id, message_id, source_message, caption_html):
-    display_caption, links = split_caption_links(caption_html)
+    _, links = split_caption_links(caption_html)
     original = getattr(source_message, 'rich_message', None)
     blocks = []
     caption_added = False
     for block in getattr(original, 'blocks', []) or []:
         kind = getattr(block, 'type', None)
         if kind in ('collage', 'slideshow'):
-            rebuilt = _rebuild_rich_media_block(block, display_caption)
+            rebuilt = _rebuild_rich_media_block(block, caption_html)
             caption_added = True
         elif _rich_block_media(block):
-            rebuilt = _rebuild_rich_media_block(block, display_caption if not caption_added else '')
+            rebuilt = _rebuild_rich_media_block(block, caption_html if not caption_added else '')
             caption_added = True
         else:
             continue
         if rebuilt is not None:
             blocks.append(rebuilt)
-    blocks.extend(rich_button_blocks(links))
+    blocks.extend(rich_button_blocks(_button_links_outside_caption(caption_html, links)))
     if not any(_rich_block_media(block) for block in _iter_rich_blocks(getattr(original, 'blocks', []) or [])):
         raise ValueError('Rich Message does not contain media that can be edited as a caption')
     bot.edit_message_text(
@@ -258,6 +258,12 @@ def _edit_rich_media_caption(chat_id, message_id, source_message, caption_html):
 def _rich_caption(caption_html):
     rich_text = caption_rich_text(caption_html)
     return telebot.types.RichBlockCaption(text=rich_text) if rich_text else None
+
+
+def _button_links_outside_caption(caption_html, links):
+    _, caption_links = split_caption_links(caption_html)
+    inline_urls = {link.url for link in caption_links}
+    return [link for link in links if normalize_link(link).url not in inline_urls]
 
 
 def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True, use_cover=True):
@@ -297,7 +303,7 @@ def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True,
 
 def _send_rich_media(chat_id, message, kind, file_id, caption_html, links, protect_content=None, reply_to_source=True):
     blocks = [_rich_media_block(message, kind, file_id, caption_html)]
-    blocks.extend(rich_button_blocks(links))
+    blocks.extend(rich_button_blocks(_button_links_outside_caption(caption_html, links)))
     rich_message = telebot.types.InputRichMessage(blocks=blocks)
     kwargs = {
         'protect_content': bool(protected_content_getter(chat_id)) if protect_content is None else protect_content,
@@ -315,7 +321,7 @@ def _send_rich_media(chat_id, message, kind, file_id, caption_html, links, prote
 
 
 def _send_rich_album(chat_id, messages, caption_html, links, protect_content, spoiler_enabled):
-    display_caption, _ = split_caption_links(caption_html)
+    button_links = _button_links_outside_caption(caption_html, links)
     media_items = []
     for index, message in enumerate(messages):
         kind, file_id = _get_group_media_file(message)
@@ -331,18 +337,18 @@ def _send_rich_album(chat_id, messages, caption_html, links, protect_content, sp
         ]
         collage = telebot.types.InputRichBlockCollage(
             blocks=media_blocks,
-            caption=_rich_caption(display_caption),
+            caption=_rich_caption(caption_html),
         )
         blocks = [collage]
     else:
         blocks = [
             _rich_media_block(
-                item, kind, file_id, display_caption if index == 0 else '',
+                item, kind, file_id, caption_html if index == 0 else '',
                 use_spoiler=spoiler_enabled, use_cover=False,
             )
             for index, (item, kind, file_id) in enumerate(media_items)
         ]
-    blocks.extend(rich_button_blocks(links))
+    blocks.extend(rich_button_blocks(button_links))
     rich_message = telebot.types.InputRichMessage(blocks=blocks)
     kwargs = {'protect_content': protect_content}
     thread_id = getattr(messages[0], 'message_thread_id', None)
@@ -440,8 +446,8 @@ def _send_unprotected_copy(chat_id, source):
 
     file_kind, file_id = _get_group_media_file(source)
     if file_kind and file_id:
-        caption_html = _caption_for_unprotected_copy(source)
-        caption_html, links = split_caption_links(caption_html)
+        raw_caption_html = _caption_for_unprotected_copy(source)
+        caption_html, links = split_caption_links(raw_caption_html)
         _, saved_links = split_caption_links(caption_getter() or '')
         group_id = getattr(source, 'media_group_id', None)
         album_record = album_link_message_getter(chat_id, group_id) if group_id else None
@@ -449,7 +455,7 @@ def _send_unprotected_copy(chat_id, source):
         links = _merge_links(links, _message_url_buttons(source), album_links, saved_links)
         if links:
             return _send_rich_media(
-                chat_id, source, file_kind, file_id, caption_html, links,
+                chat_id, source, file_kind, file_id, raw_caption_html, links,
                 protect_content=False, reply_to_source=False,
             )
         kwargs = dict(reply_kwargs)
@@ -1185,7 +1191,7 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
                 time.sleep(GROUP_REPOST_CAPTION_RETRY_DELAY)
 
             if links:
-                replacement = _send_rich_media(chat_id, message, kind, file_id, caption_to_send, links)
+                replacement = _send_rich_media(chat_id, message, kind, file_id, caption_html, links)
             else:
                 replacement = _send_single_media_to_telegram(
                     chat_id, message, kind, file_id, caption_to_send,

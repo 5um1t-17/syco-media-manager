@@ -84,7 +84,15 @@ def _rich_children(children):
         if tag in ('tg-spoiler',) or (tag == 'span' and child.attrs.get('class') == 'tg-spoiler'):
             result.append(telegram_types.RichTextSpoiler(text=text))
         elif tag == 'a' and child.attrs.get('href'):
-            result.append(telegram_types.RichTextUrl(text=text, url=child.attrs['href']))
+            url = child.attrs['href']
+            if _button_url(url):
+                label = _italic_button_label(_plain_rich_text(text))
+                link = normalize_link((label, url, (child.attrs.get('style') or '').strip().lower()))
+                result.append(telegram_types.RichTextButton(button=telegram_types.RichMessageButton(
+                    text=link.label, url=link.url, style=link.style,
+                )))
+            else:
+                result.append(telegram_types.RichTextUrl(text=text, url=url))
         elif tag == 'tg-emoji' and child.attrs.get('emoji-id'):
             alternative = ''.join(str(part) for part in text)
             result.append(telegram_types.RichTextCustomEmoji(
@@ -102,9 +110,19 @@ def _rich_children(children):
 def caption_rich_text(caption_html):
     """Parse Telegram caption HTML into the rich-text objects used by Rich Messages."""
     parser = _RichTextParser()
-    parser.feed(telegram_caption_html(caption_html))
+    parser.feed(caption_html or '')
     parser.close()
     return _rich_children(parser.root.children)
+
+
+def _plain_rich_text(items):
+    output = []
+    for item in items if isinstance(items, list) else [items]:
+        if isinstance(item, str):
+            output.append(item)
+        elif hasattr(item, 'text'):
+            output.append(_plain_rich_text(item.text))
+    return ''.join(output)
 
 
 def rich_text_to_html(rich_text):
@@ -126,6 +144,13 @@ def rich_text_to_html(rich_text):
             output.append(f'<{tag}>{text}</{tag}>')
         elif kind == 'url':
             output.append(f'<a href="{escape(getattr(item, "url", ""), quote=True)}">{text}</a>')
+        elif kind == 'button':
+            button = getattr(item, 'button', None)
+            url = escape(getattr(button, 'url', '') or '', quote=True)
+            style = getattr(button, 'style', None) or 'success'
+            label = escape(getattr(button, 'text', '') or '')
+            if url:
+                output.append(f'<a href="{url}" style="{escape(style, quote=True)}">{label}</a>')
         elif kind == 'custom_emoji':
             emoji_id = escape(getattr(item, 'custom_emoji_id', ''), quote=True)
             output.append(f'<tg-emoji emoji-id="{emoji_id}">{escape(getattr(item, "alternative_text", ""))}</tg-emoji>')
@@ -140,11 +165,21 @@ def rich_button_blocks(links):
     blocks = []
     for start in range(0, len(normalized), 8):
         buttons = [
-            telegram_types.RichMessageButton(text=label, url=url, style=style)
+            telegram_types.RichMessageButton(text=_italic_button_label(label), url=url, style=style)
             for label, url, style in normalized[start:start + 8]
         ]
-        blocks.append(telegram_types.InputRichBlockButtons(buttons=buttons, align='center'))
+        blocks.append(telegram_types.InputRichBlockButtons(buttons=buttons, align='left'))
     return blocks
+
+
+def _italic_button_label(label):
+    """Use Unicode italic letters because Telegram button labels cannot use italic entities."""
+    italic = {}
+    for codepoint in range(ord('A'), ord('Z') + 1):
+        italic[codepoint] = chr(codepoint - ord('A') + 0x1D434)
+    for codepoint in range(ord('a'), ord('z') + 1):
+        italic[codepoint] = '\u210e' if codepoint == ord('h') else chr(codepoint - ord('a') + 0x1D44E)
+    return str(label).translate(italic)
 
 
 def _button_url(value):

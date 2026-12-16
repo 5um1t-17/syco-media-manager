@@ -28,7 +28,11 @@ class CaptionLinksTests(unittest.TestCase):
         self.assertEqual(telegram_caption_html(caption),
                          '<a href="https://example.com">Join</a>\n<a href="https://example.org/?a=1&amp;b=2">Report</a>')
         rich_button = rich_button_blocks(links)[0].to_dict()['buttons'][1]
-        self.assertEqual(rich_button, {'text': 'Report', 'style': 'danger', 'url': 'https://example.org/?a=1&b=2'})
+        self.assertEqual(rich_button, {
+            'text': '\U0001d445\U0001d452\U0001d45d\U0001d45c\U0001d45f\U0001d461',
+            'style': 'danger', 'url': 'https://example.org/?a=1&b=2',
+        })
+        self.assertEqual(rich_button_blocks(links)[0].to_dict()['align'], 'left')
 
     def test_caption_formatting_becomes_rich_message_text(self):
         formatted = caption_rich_text('<b>Bold</b> and <i>italic</i>')

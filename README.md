@@ -38,7 +38,7 @@ New videos every week
 <a href="https://t.me/your_support" style="danger">🚩 Report</a>
 ```
 
-The media will show `New videos every week` with green **💬 Contact** and red **🚩 Report** buttons inside the same Telegram Rich Message. The bot uses green `success` by default. Set `style="danger"` for red or `style="success"` for green. Multiple links become buttons in their original order. Telegram-formatted text links and `http`, `https`, or `tg://` anchor URLs are supported. Other links remain in the caption.
+The media keeps caption links inline at their original positions as compact Telegram Rich Message buttons. Button labels use italic letter forms. The bot uses green `success` by default. Set `style="danger"` for red or `style="success"` for green. Multiple links stay in their original order. Telegram-formatted text links and `http`, `https`, or `tg://` anchor URLs are supported. Other links remain in the caption.
 
 ---
 
