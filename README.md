@@ -8,6 +8,7 @@ A high-performance, fault-tolerant Telegram bot that automatically replaces and 
 
 - **Automated Caption Enforcement**: Appends your custom-configured caption (with rich Telegram HTML support) to photos, videos, animations, documents, audio, and voice messages posted by administrators.
 - **Spoiler Overlay**: Automatically applies native Telegram spoiler overlays to visual media (`photo`, `video`, `animation`).
+- **Link Buttons**: Converts caption links into inline URL buttons using the link text as the button label. Other caption text and formatting remain in place.
 - **Resilient Bulk & Album Media Handling**:
   - Automatically handles bulk uploads and albums (media groups) without dropping items.
   - Automatically chunks large albums (>10 items) to comply with Telegram Bot API limits.
@@ -24,6 +25,21 @@ A high-performance, fault-tolerant Telegram bot that automatically replaces and 
   - `/sp` / `/sp_on` / `/sp_off` — Toggle the spoiler effect on photos, videos, and animations for the current group.
   - `/protection` / `/protection_on` / `/protection_off` — View or toggle protected content mode for the current group.
   - `/setcap` / `/deletecap` — Set or delete the global media caption in private chat.
+
+---
+
+## Caption link buttons
+
+In a private chat with the bot, use `/setcap` and enter a caption such as
+
+```html
+New videos every week
+<a href="https://t.me/your_contact">💬 Contact</a>
+```
+
+The media will show `New videos every week` with a **💬 Contact** button below it. Multiple links become buttons in their original order. Telegram-formatted text links and `http`, `https`, or `tg://` anchor URLs are supported. Other links remain in the caption.
+
+Telegram does not support inline keyboards on albums. For an album, the bot sends the buttons in a reply to the first item. If that reply cannot be sent, the links remain in the album caption.
 
 ---
 

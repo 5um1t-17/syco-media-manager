@@ -11,6 +11,7 @@ from telebot import apihelper
 from pymongo import MongoClient
 
 import group_media_caption
+from caption_links import split_caption_links
 
 
 def _env_admin_ids():
@@ -105,6 +106,30 @@ def delete_caption():
         except Exception as exc:
             print(f"[db] error deleting media_caption from MongoDB: {exc}", flush=True)
             raise
+
+
+def get_album_link_message(chat_id, media_group_id):
+    """Find an album's button reply and links, including after a restart."""
+    key = f"album_link_reply:{chat_id}:{media_group_id}"
+    try:
+        setting = settings_collection.find_one({"_id": key})
+        return setting
+    except Exception as exc:
+        print(f"[db] error reading album link reply: {exc}", flush=True)
+        return None
+
+
+def set_album_link_message(chat_id, media_group_id, message_id, links=()):
+    key = f"album_link_reply:{chat_id}:{media_group_id}"
+    try:
+        if message_id is None:
+            settings_collection.delete_one({"_id": key})
+        else:
+            settings_collection.update_one(
+                {"_id": key}, {"$set": {"message_id": message_id, "links": list(links)}}, upsert=True,
+            )
+    except Exception as exc:
+        print(f"[db] error saving album link reply: {exc}", flush=True)
 
 
 def get_protected_content(chat_id=None):
@@ -317,8 +342,10 @@ def _cancel_menu():
     return markup
 
 
-def _caption_preview_menu(token):
+def _caption_preview_menu(token, links=()):
     markup = telebot.types.InlineKeyboardMarkup()
+    for label, url in links:
+        markup.row(telebot.types.InlineKeyboardButton(label, url=url))
     markup.row(
         telebot.types.InlineKeyboardButton("✅ Save caption", callback_data=f"caption:confirm:{token}"),
         telebot.types.InlineKeyboardButton("Cancel", callback_data=f"caption:discard:{token}"),
@@ -334,9 +361,10 @@ def _show_caption_preview(user_id, chat_id, caption_html):
             _caption_preview_pending.pop(old_key, None)
         _caption_preview_pending[key] = caption_html
     bot.delete_state(user_id, chat_id)
+    display_caption, links = split_caption_links(caption_html)
     preview_text = (
         "<b>Caption preview</b>\n\n"
-        + caption_html
+        + (display_caption or "<i>Link buttons only</i>")
         + "\n\n<i>This formatted caption will be appended after existing media captions. Save it?</i>"
     )
     try:
@@ -344,7 +372,7 @@ def _show_caption_preview(user_id, chat_id, caption_html):
             chat_id,
             preview_text,
             parse_mode="HTML",
-            reply_markup=_caption_preview_menu(token),
+            reply_markup=_caption_preview_menu(token, links),
         )
     except Exception as error:
         with _caption_preview_lock:
@@ -693,6 +721,8 @@ group_media_caption.configure(
     schedule_delete=_schedule_delete,
     get_protected_content=get_protected_content,
     get_spoiler_effect=get_spoiler_effect,
+    get_album_link_message=get_album_link_message,
+    set_album_link_message=set_album_link_message,
 )
 group_media_caption.register_handlers()
 

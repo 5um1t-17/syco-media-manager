@@ -1,0 +1,36 @@
+import unittest
+
+from caption_links import link_keyboard, split_caption_links
+
+
+class CaptionLinksTests(unittest.TestCase):
+    def test_extracts_links_and_preserves_formatting(self):
+        caption = '<b>Weekly videos</b>\n<a href="https://example.com/?a=1&amp;b=2">💬 <i>Contact</i></a>\n<a href="tg://resolve?domain=test">Channel</a>'
+        display, links = split_caption_links(caption)
+        self.assertEqual(display, '<b>Weekly videos</b>')
+        self.assertEqual(links, [('💬 Contact', 'https://example.com/?a=1&b=2'), ('Channel', 'tg://resolve?domain=test')])
+        markup = link_keyboard(links)
+        self.assertEqual(markup.keyboard[0][0].text, '💬 Contact')
+        self.assertEqual(markup.keyboard[1][0].url, 'tg://resolve?domain=test')
+
+    def test_only_link_leaves_no_caption(self):
+        self.assertEqual(split_caption_links('<b><a href="https://example.com">Contact</a></b>'),
+                         ('', [('Contact', 'https://example.com')]))
+
+    def test_unsupported_or_incomplete_links_stay_in_caption(self):
+        for caption in ('<a href="mailto:a@example.com">Email</a>',
+                        '<a href="javascript:alert(1)">No</a>',
+                        '<a href="https://example.com">Unclosed',
+                        '&lt;a href="https://example.com"&gt;Text&lt;/a&gt;'):
+            with self.subTest(caption=caption):
+                self.assertEqual(split_caption_links(caption), (caption, []))
+
+    def test_extra_links_remain_in_caption(self):
+        caption = '\n'.join(f'<a href="https://example.com/{i}">{i}</a>' for i in range(101))
+        display, links = split_caption_links(caption)
+        self.assertEqual(len(links), 100)
+        self.assertEqual(display, '<a href="https://example.com/100">100</a>')
+
+
+if __name__ == '__main__':
+    unittest.main()

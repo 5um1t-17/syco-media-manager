@@ -12,6 +12,7 @@ from threading import Lock, RLock, Thread, Timer
 
 import telebot
 from telebot.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
+from caption_links import link_keyboard, split_caption_links
 
 GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 1.2
 GROUP_MEDIA_REPOST_SETTLE_SECONDS = 1.5
@@ -46,10 +47,13 @@ caption_getter = lambda: ""
 protected_content_getter = lambda: True
 spoiler_effect_getter = lambda chat_id=None: True
 schedule_delete_fn = lambda chat_id, message_id, delay: None
+album_link_message_getter = lambda chat_id, media_group_id: None
+album_link_message_setter = lambda chat_id, media_group_id, message_id, links=(): None
 admin_reply_vanish_seconds = 90
 
-def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None, get_spoiler_effect=None):
+def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None, get_spoiler_effect=None, get_album_link_message=None, set_album_link_message=None):
     global bot, GROUP_ANONYMOUS_BOT_ID, caption_getter, protected_content_getter, schedule_delete_fn, admin_reply_vanish_seconds, spoiler_effect_getter
+    global album_link_message_getter, album_link_message_setter
     bot = bot_client
     GROUP_ANONYMOUS_BOT_ID = anonymous_bot_id
     caption_getter = get_caption
@@ -57,6 +61,8 @@ def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_
     spoiler_effect_getter = get_spoiler_effect or (lambda chat_id=None: True)
     schedule_delete_fn = schedule_delete
     admin_reply_vanish_seconds = reply_vanish_seconds
+    album_link_message_getter = get_album_link_message or (lambda chat_id, media_group_id: None)
+    album_link_message_setter = set_album_link_message or (lambda chat_id, media_group_id, message_id, links=(): None)
 
 def register_handlers():
     media_types = ['photo', 'video', 'document', 'audio', 'animation', 'voice']
@@ -138,6 +144,87 @@ def _expire_resend_confirmation(token, expires_at):
     _delete_message_now(pending['chat_id'], pending.get('prompt_message_id'))
 
 
+def _merge_links(*groups):
+    links = []
+    seen = set()
+    for group in groups:
+        for label, url in group:
+            if url not in seen and len(links) < 100:
+                links.append((label, url))
+                seen.add(url)
+    return links
+
+
+def _message_url_buttons(message):
+    markup = getattr(message, 'reply_markup', None)
+    return [
+        (button.text, button.url)
+        for row in getattr(markup, 'keyboard', []) or []
+        for button in row if getattr(button, 'url', None)
+    ]
+
+
+def _sync_album_link_message(chat_id, media_group_id, target_id, links, thread_id=None, protected=None):
+    """Albums cannot carry keyboards, so keep a linked reply for their buttons."""
+    record = album_link_message_getter(chat_id, media_group_id) if media_group_id else None
+    existing_id = record.get('message_id') if record else None
+    if not links:
+        if existing_id:
+            bot.delete_message(chat_id, existing_id)
+            album_link_message_setter(chat_id, media_group_id, None)
+        return
+    markup = link_keyboard(links)
+    if existing_id:
+        try:
+            bot.edit_message_reply_markup(chat_id=chat_id, message_id=existing_id, reply_markup=markup)
+        except Exception as error:
+            if 'message to edit not found' in str(error).lower():
+                existing_id = None
+            elif 'message is not modified' not in str(error).lower():
+                raise
+        if existing_id:
+            album_link_message_setter(chat_id, media_group_id, existing_id, links)
+            return
+    kwargs = {
+        'reply_markup': markup,
+        'reply_to_message_id': target_id,
+        'allow_sending_without_reply': False,
+        'protect_content': bool(protected_content_getter(chat_id)) if protected is None else protected,
+    }
+    if thread_id is not None:
+        kwargs['message_thread_id'] = thread_id
+    _wait_for_group_repost_slot(chat_id)
+    sent = _send_with_flood_retry(chat_id, bot.send_message, chat_id, '🔗', **kwargs)
+    if media_group_id:
+        album_link_message_setter(chat_id, media_group_id, sent.message_id, links)
+
+
+def _edit_caption_with_links(chat_id, message_id, caption_html, media_group_id=None, thread_id=None):
+    display, links = split_caption_links(caption_html)
+    if media_group_id:
+        # Keep the original links available if Telegram cannot send the button reply.
+        try:
+            bot.edit_message_caption(caption_html, chat_id=chat_id, message_id=message_id, parse_mode='HTML')
+        except Exception as error:
+            if 'message is not modified' not in str(error).lower():
+                raise
+        try:
+            _sync_album_link_message(chat_id, media_group_id, message_id, links, thread_id)
+        except Exception as error:
+            print(f"[group-media-caption] couldn't update album buttons chat={chat_id}: {error}", flush=True)
+            return
+        if not links:
+            return
+        markup = None
+    else:
+        markup = link_keyboard(links)
+    try:
+        bot.edit_message_caption(display, chat_id=chat_id, message_id=message_id, parse_mode='HTML', reply_markup=markup)
+    except Exception as error:
+        if 'message is not modified' not in str(error).lower():
+            raise
+
+
 def _send_unprotected_copy(chat_id, source):
     # Send as a standalone post so the forwardable copy doesn't inherit a
     # reply link to the protected source. Preserve forum topic placement.
@@ -158,7 +245,15 @@ def _send_unprotected_copy(chat_id, source):
     file_kind, file_id = _get_group_media_file(source)
     if file_kind and file_id:
         caption_html = _caption_for_unprotected_copy(source)
+        caption_html, links = split_caption_links(caption_html)
+        _, saved_links = split_caption_links(caption_getter() or '')
+        group_id = getattr(source, 'media_group_id', None)
+        album_record = album_link_message_getter(chat_id, group_id) if group_id else None
+        album_links = album_record.get('links', []) if album_record else []
+        links = _merge_links(links, _message_url_buttons(source), album_links, saved_links)
         kwargs = dict(reply_kwargs)
+        if links:
+            kwargs['reply_markup'] = link_keyboard(links)
         if caption_html:
             kwargs['caption'] = caption_html
             kwargs['parse_mode'] = 'HTML'
@@ -205,6 +300,10 @@ def _caption_for_unprotected_copy(source):
             saved_text,
             saved_caption,
         )
+    display, links = split_caption_links(saved_caption)
+    display_text = _caption_visible_text(display)
+    if links and (not display_text or original_text.endswith(display_text)):
+        return original_html
     combined = _append_saved_caption_html(original_caption, original_entities, saved_caption)
     if len(_caption_visible_text(combined)) > 1024:
         raise ValueError("combined source and saved captions exceed Telegram's 1024 character limit")
@@ -396,15 +495,10 @@ def handle_custom_caption_command(message):
         if old_pending:
             _delete_message_now(chat.id, old_pending.get('prompt_message_id'))
         saved_caption = caption_getter() or ''
-        saved_caption_text = _caption_visible_text(saved_caption)
-        if (getattr(target, 'caption', None) or '') == saved_caption_text:
-            return
         try:
-            bot.edit_message_caption(
-                saved_caption,
-                chat_id=chat.id,
-                message_id=target.message_id,
-                parse_mode='HTML',
+            _edit_caption_with_links(
+                chat.id, target.message_id, saved_caption,
+                getattr(target, 'media_group_id', None), getattr(target, 'message_thread_id', None),
             )
         except Exception as error:
             print(
@@ -431,6 +525,11 @@ def handle_custom_caption_command(message):
     saved_caption_text = _caption_visible_text(saved_caption)
     if saved_caption_text and current_caption.endswith(saved_caption_text):
         current_caption = current_caption[:-len(saved_caption_text)].rstrip()
+    else:
+        display, links = split_caption_links(saved_caption)
+        display_text = _caption_visible_text(display)
+        if links and display_text and current_caption.endswith(display_text):
+            current_caption = current_caption[:-len(display_text)].rstrip()
     current_display = html.escape(current_caption) if current_caption else '<i>None</i>'
     prompt = bot.send_message(
         chat.id,
@@ -442,6 +541,8 @@ def handle_custom_caption_command(message):
     expires_at = time.monotonic() + 300
     pending = {
         'target_message_id': target.message_id,
+        'media_group_id': getattr(target, 'media_group_id', None),
+        'thread_id': getattr(target, 'message_thread_id', None),
         'prompt_message_id': prompt.message_id,
         'expires_at': expires_at,
     }
@@ -495,11 +596,9 @@ def handle_custom_caption_input(message):
         timer.start()
         return
     try:
-        bot.edit_message_caption(
-            full_caption,
-            chat_id=message.chat.id,
-            message_id=pending['target_message_id'],
-            parse_mode='HTML',
+        _edit_caption_with_links(
+            message.chat.id, pending['target_message_id'], full_caption,
+            pending.get('media_group_id'), pending.get('thread_id'),
         )
     except Exception as error:
         print(
@@ -614,6 +713,13 @@ def _append_saved_caption_html(original_caption, original_entities, saved_captio
     if not saved_caption:
         return original_html
     return f"{original_html}\n\n{saved_caption}" if original_html else saved_caption
+
+
+def _combined_caption_html(original_caption, original_entities, saved_caption):
+    saved_text = _caption_visible_text(saved_caption)
+    if saved_text and (original_caption or '').endswith(saved_text):
+        return _replace_saved_caption_suffix(original_caption, original_entities, saved_text, saved_caption)
+    return _append_saved_caption_html(original_caption, original_entities, saved_caption)
 
 def _caption_already_present(messages, saved_caption):
     saved_text = _caption_visible_text(saved_caption)
@@ -771,7 +877,7 @@ def _has_pending_album_batches(chat_id):
 
 
 def _send_single_media_to_telegram(
-    chat_id, message, kind, file_id, caption_text, parse_mode='HTML', use_cover=True, use_spoiler=True
+    chat_id, message, kind, file_id, caption_text, parse_mode='HTML', use_cover=True, use_spoiler=True, links=()
 ):
     """Send one piece of media using its dedicated Bot API method with adaptive parameter fallbacks."""
     send_method = {
@@ -792,6 +898,8 @@ def _send_single_media_to_telegram(
         kwargs['caption'] = caption_text
         if parse_mode:
             kwargs['parse_mode'] = parse_mode
+    if links:
+        kwargs['reply_markup'] = link_keyboard(links)
 
     spoiler_enabled = bool(spoiler_effect_getter(chat_id))
     if use_spoiler and spoiler_enabled and kind in ('photo', 'video', 'animation'):
@@ -828,12 +936,13 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
         print(f"[group-media-caption] skipped unsupported single media chat={chat_id} message={message.message_id}", flush=True)
         return False
 
-    caption_html = _append_saved_caption_html(
+    caption_html = _combined_caption_html(
         message.caption,
         getattr(message, 'caption_entities', None),
         saved_caption,
     )
-    if len(_caption_visible_text(caption_html)) > 1024:
+    caption_to_send, links = split_caption_links(caption_html)
+    if len(_caption_visible_text(caption_to_send)) > 1024:
         print(
             f"[group-media-caption] skipped chat={chat_id} message={message.message_id}: "
             f"combined caption exceeds 1024 characters",
@@ -846,7 +955,6 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
         return False
 
     last_error = None
-    caption_to_send = caption_html
     parse_mode = 'HTML'
     use_cover = True
     use_spoiler = True
@@ -863,7 +971,7 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
 
             replacement = _send_single_media_to_telegram(
                 chat_id, message, kind, file_id, caption_to_send,
-                parse_mode=parse_mode, use_cover=use_cover, use_spoiler=use_spoiler,
+                parse_mode=parse_mode, use_cover=use_cover, use_spoiler=use_spoiler, links=links,
             )
             _keep_replacement_message(chat_id, replacement)
             last_error = None
@@ -877,7 +985,12 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
                 flush=True,
             )
             # Automatic adaptive recoveries on subsequent attempts:
-            if _is_html_entity_error(e):
+            if links and any(term in err_str for term in ('button_url_invalid', 'reply_markup_invalid', 'buttons are invalid')):
+                # Keep links in the caption if Telegram rejects a keyboard URL.
+                caption_to_send = caption_html
+                parse_mode = 'HTML'
+                links = []
+            elif _is_html_entity_error(e):
                 # If Telegram couldn't parse the HTML tags, strip tags and send as clean plain text
                 print(f"[group-media-caption] HTML parse failed; falling back to plain text for message={message.message_id}", flush=True)
                 caption_to_send = _strip_html_tags(caption_to_send)
@@ -938,7 +1051,12 @@ def _repost_group_media(messages):
             print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_error}", flush=True)
         return
 
-    if _caption_already_present(messages, saved_caption):
+    _, saved_links = split_caption_links(saved_caption)
+    source_has_links = any(
+        split_caption_links(_caption_as_html(getattr(msg, 'caption', None), getattr(msg, 'caption_entities', None)))[1]
+        for msg in messages
+    )
+    if _caption_already_present(messages, saved_caption) and not saved_links and not source_has_links:
         print(f"[group-media-caption] already present chat={chat_id} messages={len(messages)}; leaving source unchanged", flush=True)
         return
 
@@ -1085,6 +1203,24 @@ def _repost_group_media(messages):
                     media_items[0].parse_mode = None
 
         if album_sent and replacements:
+            if chunk_idx == 0:
+                display_caption, album_links = split_caption_links(album_caption)
+                if album_links:
+                    first = replacements[0]
+                    try:
+                        _sync_album_link_message(
+                            chat_id, getattr(first, 'media_group_id', None), first.message_id,
+                            album_links, album_thread_id, album_protected,
+                        )
+                        # Only remove the anchors after the button reply exists.
+                        bot.edit_message_caption(
+                            display_caption, chat_id=chat_id, message_id=first.message_id, parse_mode='HTML',
+                        )
+                    except Exception as error:
+                        print(
+                            f"[group-media-caption] couldn't finish album buttons chat={chat_id}: {error}",
+                            flush=True,
+                        )
             for index, replacement in enumerate(replacements):
                 _keep_replacement_message(chat_id, replacement, react=(index == 0))
             for message in chunk:
