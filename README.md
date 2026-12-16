@@ -22,6 +22,7 @@ A high-performance, fault-tolerant Telegram bot that automatically replaces and 
 - **Admin Commands**:
   - `/cc` — Reply to any reposted media to edit or reset its caption in place.
   - `/rs` — Reply to a protected media message to send a one-time forwardable copy.
+  - `/rich on` / `/rich off` — Choose Rich Messages or standard captions for the current group. Group admins, including anonymous admins, can set this per group.
   - `/sp` / `/sp_on` / `/sp_off` — Toggle the spoiler effect on photos, videos, and animations for the current group.
   - `/protection` / `/protection_on` / `/protection_off` — View or toggle protected content mode for the current group.
   - `/setcap` / `/deletecap` — Set or delete the global media caption in private chat.
@@ -38,7 +39,9 @@ New videos every week
 <a href="https://t.me/your_support">🚩 Report</a>
 ```
 
-The media keeps caption links inline at their original positions as compact Telegram Rich Message buttons. Button labels use italic letter forms. Button colors alternate by chat on each successful post that has buttons, cycling green `success` and red `danger`. The last color is saved in MongoDB, so the sequence continues after a restart. Multiple links in one post use the same color and stay in their original order. Telegram-formatted text links and `http`, `https`, or `tg://` anchor URLs are supported. Other links remain in the caption.
+Rich caption mode is enabled by default. Group admins can use `/rich off` to send standard Telegram media captions with clickable inline links, or `/rich on` to use Rich Messages. The setting is stored per group and applies to new reposts. Anonymous group admins can use the same commands.
+
+In Rich caption mode, the media keeps caption links inline at their original positions as compact Telegram Rich Message buttons. Button labels use italic letter forms. Button colors alternate by chat on each successful post that has buttons, cycling green `success` and red `danger`. The last color is saved in MongoDB, so the sequence continues after a restart. Multiple links in one post use the same color and stay in their original order. Telegram-formatted text links and `http`, `https`, or `tg://` anchor URLs are supported. Other links remain in the caption.
 
 ---
 

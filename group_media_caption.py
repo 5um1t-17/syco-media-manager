@@ -55,11 +55,12 @@ album_link_message_getter = lambda chat_id, media_group_id: None
 album_link_message_setter = lambda chat_id, media_group_id, message_id, links=(): None
 caption_button_style_getter = lambda chat_id: None
 caption_button_style_setter = lambda chat_id, style: None
+rich_caption_mode_getter = lambda chat_id: True
 admin_reply_vanish_seconds = 90
 
-def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None, get_spoiler_effect=None, get_album_link_message=None, set_album_link_message=None, get_button_style=None, set_button_style=None):
+def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None, get_spoiler_effect=None, get_album_link_message=None, set_album_link_message=None, get_button_style=None, set_button_style=None, get_rich_caption_mode=None):
     global bot, GROUP_ANONYMOUS_BOT_ID, caption_getter, protected_content_getter, schedule_delete_fn, admin_reply_vanish_seconds, spoiler_effect_getter
-    global album_link_message_getter, album_link_message_setter, caption_button_style_getter, caption_button_style_setter
+    global album_link_message_getter, album_link_message_setter, caption_button_style_getter, caption_button_style_setter, rich_caption_mode_getter
     bot = bot_client
     GROUP_ANONYMOUS_BOT_ID = anonymous_bot_id
     caption_getter = get_caption
@@ -71,6 +72,7 @@ def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_
     album_link_message_setter = set_album_link_message or (lambda chat_id, media_group_id, message_id, links=(): None)
     caption_button_style_getter = get_button_style or (lambda chat_id: None)
     caption_button_style_setter = set_button_style or (lambda chat_id, style: None)
+    rich_caption_mode_getter = get_rich_caption_mode or (lambda chat_id: True)
 
 def register_handlers():
     media_types = ['photo', 'video', 'document', 'audio', 'animation', 'voice']
@@ -1200,6 +1202,13 @@ def _send_single_media_to_telegram(
         if cover_file_id:
             kwargs['cover'] = cover_file_id
 
+    if kind == 'video':
+        video_info = getattr(message, 'video', None)
+        for attribute in ('duration', 'width', 'height'):
+            value = getattr(video_info, attribute, None)
+            if value is not None:
+                kwargs[attribute] = value
+
     thread_id = getattr(message, 'message_thread_id', None)
     if thread_id is not None:
         kwargs['message_thread_id'] = thread_id
@@ -1231,8 +1240,9 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
         getattr(message, 'caption_entities', None),
         saved_caption,
     )
-    caption_to_send, links = split_caption_links(caption_html)
-    if len(_caption_visible_text(caption_to_send)) > 1024:
+    _, links = split_caption_links(caption_html)
+    caption_to_send = telegram_caption_html(caption_html)
+    if len(_caption_visible_text(caption_html)) > 1024:
         print(
             f"[group-media-caption] skipped chat={chat_id} message={message.message_id}: "
             f"combined caption exceeds 1024 characters",
@@ -1248,6 +1258,7 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
     parse_mode = 'HTML'
     use_cover = True
     use_spoiler = True
+    use_rich_caption = bool(rich_caption_mode_getter(chat_id))
 
     for attempt in range(1, GROUP_REPOST_CAPTION_RETRIES + 1):
         try:
@@ -1259,7 +1270,7 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
                 )
                 time.sleep(GROUP_REPOST_CAPTION_RETRY_DELAY)
 
-            if links:
+            if use_rich_caption:
                 replacement = _send_rich_media(chat_id, message, kind, file_id, caption_html, links)
             else:
                 replacement = _send_single_media_to_telegram(
@@ -1277,9 +1288,17 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
                 f"chat={chat_id} message={message.message_id} kind={kind}: {e}",
                 flush=True,
             )
-            # Automatic adaptive recoveries on subsequent attempts:
-            if links and any(term in err_str for term in ('button_url_invalid', 'reply_markup_invalid', 'buttons are invalid')):
-                # Keep links in the caption if Telegram rejects a keyboard URL.
+            # Fall back to standard media captions if Rich Messages are unavailable.
+            if use_rich_caption:
+                use_rich_caption = False
+                parse_mode = 'HTML'
+                print(
+                    f"[group-media-caption] falling back to standard caption chat={chat_id} "
+                    f"message={message.message_id} after Rich Message failure: {e}",
+                    flush=True,
+                )
+            # Keep links as ordinary inline caption links if standard sending reports a markup error.
+            elif links and any(term in err_str for term in ('button_url_invalid', 'reply_markup_invalid', 'buttons are invalid')):
                 caption_to_send = telegram_caption_html(caption_html)
                 parse_mode = 'HTML'
                 links = []
@@ -1394,7 +1413,8 @@ def _repost_group_media(messages):
         album_caption = _append_saved_caption_html(original_caption, original_entities, saved_caption)
 
     album_display_caption, album_links = split_caption_links(album_caption)
-    if len(_caption_visible_text(album_display_caption)) > 1024:
+    use_rich_caption = bool(rich_caption_mode_getter(chat_id))
+    if len(_caption_visible_text(album_caption)) > 1024:
         print(f"[group-media-caption] skipped album chat={chat_id}: caption exceeds 1024 characters", flush=True)
         try:
             bot.reply_to(messages[0], "⚠️ An album caption is too long for Telegram, so I left the original album unchanged.")
@@ -1465,7 +1485,7 @@ def _repost_group_media(messages):
             kwargs['reply_to_message_id'] = replied_message.message_id
             kwargs['allow_sending_without_reply'] = True
 
-        if chunk_idx == 0 and album_links:
+        if chunk_idx == 0 and use_rich_caption:
             try:
                 replacement = _send_rich_album(
                     chat_id, chunk, album_caption, album_links, album_protected, album_spoiler,
