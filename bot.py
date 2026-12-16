@@ -137,14 +137,14 @@ def get_caption_button_style(chat_id):
     try:
         setting = settings_collection.find_one({"_id": f"caption_button_style:{chat_id}"})
         style = setting.get("value") if setting else None
-        return style if style in ("success", "danger", "primary") else None
+        return style if style in ("success", "danger") else None
     except Exception as exc:
         print(f"[db] error reading caption button style for {chat_id}: {exc}", flush=True)
         return None
 
 
 def set_caption_button_style(chat_id, style):
-    if style not in ("success", "danger", "primary"):
+    if style not in ("success", "danger"):
         return
     try:
         settings_collection.update_one(
