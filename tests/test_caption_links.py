@@ -1,6 +1,6 @@
 import unittest
 
-from caption_links import link_keyboard, split_caption_links, telegram_caption_html
+from caption_links import caption_rich_text, link_keyboard, rich_button_blocks, split_caption_links, telegram_caption_html
 
 
 class CaptionLinksTests(unittest.TestCase):
@@ -27,6 +27,14 @@ class CaptionLinksTests(unittest.TestCase):
         self.assertEqual(keyboard.to_dict()['inline_keyboard'][1][0]['style'], 'danger')
         self.assertEqual(telegram_caption_html(caption),
                          '<a href="https://example.com">Join</a>\n<a href="https://example.org/?a=1&amp;b=2">Report</a>')
+        rich_button = rich_button_blocks(links)[0].to_dict()['buttons'][1]
+        self.assertEqual(rich_button, {'text': 'Report', 'style': 'danger', 'url': 'https://example.org/?a=1&b=2'})
+
+    def test_caption_formatting_becomes_rich_message_text(self):
+        formatted = caption_rich_text('<b>Bold</b> and <i>italic</i>')
+        self.assertEqual([item.to_dict() if hasattr(item, 'to_dict') else item for item in formatted], [
+            {'type': 'bold', 'text': ['Bold']}, ' and ', {'type': 'italic', 'text': ['italic']},
+        ])
 
     def test_unsupported_or_incomplete_links_stay_in_caption(self):
         for caption in ('<a href="mailto:a@example.com">Email</a>',

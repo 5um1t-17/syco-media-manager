@@ -6,6 +6,7 @@ import re
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+import telebot.types as telegram_types
 from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 
@@ -25,6 +26,125 @@ def normalize_link(link):
 def link_button(link):
     label, url, style = normalize_link(link)
     return InlineKeyboardButton(label, url=url, style=style)
+
+
+class _RichTextNode:
+    def __init__(self, tag=None, attrs=None):
+        self.tag = tag
+        self.attrs = dict(attrs or [])
+        self.children = []
+
+
+class _RichTextParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = _RichTextNode()
+        self.stack = [self.root]
+
+    def handle_data(self, data):
+        self.stack[-1].children.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        node = _RichTextNode(tag, attrs)
+        self.stack[-1].children.append(node)
+        if tag not in ('br', 'hr', 'img'):
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if self.stack[-1].tag == tag and tag not in ('br', 'hr', 'img'):
+            self.stack.pop()
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.stack) - 1, 0, -1):
+            if self.stack[index].tag == tag:
+                del self.stack[index:]
+                break
+
+
+def _rich_children(children):
+    result = []
+    for child in children:
+        if isinstance(child, str):
+            if result and isinstance(result[-1], str):
+                result[-1] += child
+            else:
+                result.append(child)
+            continue
+        text = _rich_children(child.children)
+        tag = child.tag
+        class_name = {
+            'b': 'RichTextBold', 'strong': 'RichTextBold',
+            'i': 'RichTextItalic', 'em': 'RichTextItalic',
+            'u': 'RichTextUnderline', 'ins': 'RichTextUnderline',
+            's': 'RichTextStrikethrough', 'strike': 'RichTextStrikethrough', 'del': 'RichTextStrikethrough',
+            'code': 'RichTextCode', 'pre': 'RichTextCode',
+            'sub': 'RichTextSubscript', 'sup': 'RichTextSuperscript', 'mark': 'RichTextMarked',
+        }.get(tag)
+        if tag in ('tg-spoiler',) or (tag == 'span' and child.attrs.get('class') == 'tg-spoiler'):
+            result.append(telegram_types.RichTextSpoiler(text=text))
+        elif tag == 'a' and child.attrs.get('href'):
+            result.append(telegram_types.RichTextUrl(text=text, url=child.attrs['href']))
+        elif tag == 'tg-emoji' and child.attrs.get('emoji-id'):
+            alternative = ''.join(str(part) for part in text)
+            result.append(telegram_types.RichTextCustomEmoji(
+                custom_emoji_id=child.attrs['emoji-id'], alternative_text=alternative,
+            ))
+        elif class_name:
+            result.append(getattr(telegram_types, class_name)(text=text))
+        elif tag == 'br':
+            result.append('\n')
+        else:
+            result.extend(text)
+    return result
+
+
+def caption_rich_text(caption_html):
+    """Parse Telegram caption HTML into the rich-text objects used by Rich Messages."""
+    parser = _RichTextParser()
+    parser.feed(telegram_caption_html(caption_html))
+    parser.close()
+    return _rich_children(parser.root.children)
+
+
+def rich_text_to_html(rich_text):
+    """Convert received Rich Message caption text back to Telegram HTML."""
+    output = []
+    tag_names = {
+        'bold': 'b', 'italic': 'i', 'underline': 'u', 'strikethrough': 's',
+        'code': 'code', 'spoiler': 'tg-spoiler', 'subscript': 'sub',
+        'superscript': 'sup', 'marked': 'mark',
+    }
+    for item in rich_text if isinstance(rich_text, list) else [rich_text]:
+        if isinstance(item, str):
+            output.append(escape(item))
+            continue
+        kind = getattr(item, 'type', '')
+        text = rich_text_to_html(getattr(item, 'text', '')) if hasattr(item, 'text') else ''
+        if kind in tag_names:
+            tag = tag_names[kind]
+            output.append(f'<{tag}>{text}</{tag}>')
+        elif kind == 'url':
+            output.append(f'<a href="{escape(getattr(item, "url", ""), quote=True)}">{text}</a>')
+        elif kind == 'custom_emoji':
+            emoji_id = escape(getattr(item, 'custom_emoji_id', ''), quote=True)
+            output.append(f'<tg-emoji emoji-id="{emoji_id}">{escape(getattr(item, "alternative_text", ""))}</tg-emoji>')
+        else:
+            output.append(text)
+    return ''.join(output)
+
+
+def rich_button_blocks(links):
+    """Build Rich Message button-row blocks for converted caption links."""
+    normalized = [normalize_link(link) for link in links[:100]]
+    blocks = []
+    for start in range(0, len(normalized), 8):
+        buttons = [
+            telegram_types.RichMessageButton(text=label, url=url, style=style)
+            for label, url, style in normalized[start:start + 8]
+        ]
+        blocks.append(telegram_types.InputRichBlockButtons(buttons=buttons, align='center'))
+    return blocks
 
 
 def _button_url(value):
