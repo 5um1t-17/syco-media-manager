@@ -50,6 +50,7 @@ _caption_cache = {"value": None}
 _protection_cache = {}
 _spoiler_cache = {}
 _rich_caption_mode_cache = {}
+_caption_append_cache = {}
 
 
 def get_caption():
@@ -261,6 +262,35 @@ def set_group_rich_caption_mode(chat_id, enabled):
             raise
 
 
+def get_group_caption_append_enabled(chat_id):
+    """Saved captions are appended by default and can be disabled per group."""
+    with db_lock:
+        if chat_id in _caption_append_cache:
+            return _caption_append_cache[chat_id]
+        try:
+            setting = settings_collection.find_one({"_id": f"caption_append:{chat_id}"})
+            enabled = bool(setting.get("value", True)) if setting else True
+            _caption_append_cache[chat_id] = enabled
+            return enabled
+        except Exception as exc:
+            print(f"[db] error reading caption append setting for {chat_id}: {exc}", flush=True)
+            return True
+
+
+def set_group_caption_append_enabled(chat_id, enabled):
+    with db_lock:
+        _caption_append_cache[chat_id] = bool(enabled)
+        try:
+            settings_collection.update_one(
+                {"_id": f"caption_append:{chat_id}"},
+                {"$set": {"chat_id": int(chat_id), "value": bool(enabled)}},
+                upsert=True,
+            )
+        except Exception as exc:
+            print(f"[db] error updating caption append setting for {chat_id}: {exc}", flush=True)
+            raise
+
+
 def get_spoiler_effect(chat_id=None):
     if chat_id is not None:
         with db_lock:
@@ -453,6 +483,7 @@ def admin_help(message):
         "Group admins can reply to a message with /rs to send a forwardable copy after confirmation.\n"
         "Tap <b>Set cap</b> to update the saved media caption or <b>Delete cap</b> to clear it. Protected content starts ON.\n"
         "In a group, admins can use:\n"
+        "• /cp on or /cp off to add or skip the saved caption for that group\n"
         "• /rich on or /rich off to choose rich or standard captions for that group\n"
         "• /protection on, /protection off, or /protection reset\n"
         "• /sp on (/sp_on), /sp off (/sp_off), or /sp reset",
@@ -711,6 +742,46 @@ def configure_group_rich_caption_mode(message):
     )
 
 
+@bot.message_handler(
+    commands=["cp"],
+    func=lambda message: bool(message.chat and message.chat.type in ("group", "supergroup")),
+)
+def configure_group_caption_append(message):
+    if not group_media_caption._is_group_admin_media_sender(message):
+        _reply_group_protection(message, "Only a group admin can change caption addition for this group.", vanish=True)
+        return
+
+    parts = (message.text or "").split(maxsplit=1)
+    action = parts[1].strip().lower() if len(parts) > 1 else ""
+    chat_id = message.chat.id
+    if action in ("on", "off"):
+        enabled = action == "on"
+        try:
+            set_group_caption_append_enabled(chat_id, enabled)
+        except Exception:
+            _reply_group_protection(message, "I couldn't save this group's caption setting. Please try again.", vanish=True)
+            return
+        status = "ON" if enabled else "OFF"
+        detail = "The saved caption will be added to new media." if enabled else "New media will keep its original caption without the saved caption."
+        _reply_group_protection(
+            message,
+            f"Saved caption addition is now <b>{status}</b> for this group. {detail}",
+            vanish=True,
+        )
+        return
+    if action:
+        _reply_group_protection(message, "Use /cp on to add the saved caption or /cp off to skip it.", vanish=True)
+        return
+
+    enabled = get_group_caption_append_enabled(chat_id)
+    status = "ON" if enabled else "OFF"
+    _reply_group_protection(
+        message,
+        f"Saved caption addition is <b>{status}</b> for this group.\nUse /cp on or /cp off to change it.",
+        vanish=True,
+    )
+
+
 def _reply_group_spoiler(message, text, vanish=True):
     response = bot.reply_to(message, text)
     if vanish:
@@ -781,6 +852,7 @@ def configure_command_menus():
     group_commands = [
         telebot.types.BotCommand("cc", "Custom caption; reply with /cc r to reset"),
         telebot.types.BotCommand("rs", "Confirm and resend a forwardable copy"),
+        telebot.types.BotCommand("cp", "Turn saved caption addition on or off"),
         telebot.types.BotCommand("rich", "Choose rich or standard captions for this group"),
         telebot.types.BotCommand("protection_on", "Protect new reposts in this group"),
         telebot.types.BotCommand("protection_off", "Allow forwarding of new reposts in this group"),
@@ -794,6 +866,7 @@ def configure_command_menus():
         [
             telebot.types.BotCommand("cc", "Custom caption; reply with /cc r to reset"),
             telebot.types.BotCommand("rs", "Confirm and resend a forwardable copy"),
+            telebot.types.BotCommand("cp", "Turn saved caption addition on or off"),
             telebot.types.BotCommand("rich", "Choose rich or standard captions for this group"),
             telebot.types.BotCommand("protection_on", "Protect new reposts in this group"),
             telebot.types.BotCommand("protection_off", "Allow forwarding of new reposts in this group"),
@@ -823,6 +896,7 @@ group_media_caption.configure(
     get_button_style=get_caption_button_style,
     set_button_style=set_caption_button_style,
     get_rich_caption_mode=get_group_rich_caption_mode,
+    get_caption_append_enabled=get_group_caption_append_enabled,
 )
 group_media_caption.register_handlers()
 

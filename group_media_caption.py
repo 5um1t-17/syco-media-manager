@@ -56,11 +56,12 @@ album_link_message_setter = lambda chat_id, media_group_id, message_id, links=()
 caption_button_style_getter = lambda chat_id: None
 caption_button_style_setter = lambda chat_id, style: None
 rich_caption_mode_getter = lambda chat_id: True
+caption_append_enabled_getter = lambda chat_id: True
 admin_reply_vanish_seconds = 90
 
-def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None, get_spoiler_effect=None, get_album_link_message=None, set_album_link_message=None, get_button_style=None, set_button_style=None, get_rich_caption_mode=None):
+def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_vanish_seconds=90, get_protected_content=None, get_spoiler_effect=None, get_album_link_message=None, set_album_link_message=None, get_button_style=None, set_button_style=None, get_rich_caption_mode=None, get_caption_append_enabled=None):
     global bot, GROUP_ANONYMOUS_BOT_ID, caption_getter, protected_content_getter, schedule_delete_fn, admin_reply_vanish_seconds, spoiler_effect_getter
-    global album_link_message_getter, album_link_message_setter, caption_button_style_getter, caption_button_style_setter, rich_caption_mode_getter
+    global album_link_message_getter, album_link_message_setter, caption_button_style_getter, caption_button_style_setter, rich_caption_mode_getter, caption_append_enabled_getter
     bot = bot_client
     GROUP_ANONYMOUS_BOT_ID = anonymous_bot_id
     caption_getter = get_caption
@@ -73,6 +74,7 @@ def configure(bot_client, anonymous_bot_id, get_caption, schedule_delete, reply_
     caption_button_style_getter = get_button_style or (lambda chat_id: None)
     caption_button_style_setter = set_button_style or (lambda chat_id, style: None)
     rich_caption_mode_getter = get_rich_caption_mode or (lambda chat_id: True)
+    caption_append_enabled_getter = get_caption_append_enabled or (lambda chat_id: True)
 
 def register_handlers():
     media_types = ['photo', 'video', 'document', 'audio', 'animation', 'voice']
@@ -569,6 +571,8 @@ def _caption_for_unprotected_copy(source):
         original_entities = None
     else:
         original_html = _caption_as_html(original_caption, original_entities)
+    if not caption_append_enabled_getter(getattr(getattr(source, 'chat', None), 'id', None)):
+        return original_html
     saved_caption = caption_getter()
     if not saved_caption:
         return original_html
@@ -1354,8 +1358,9 @@ def _repost_group_media(messages):
     if not messages:
         return
     chat_id = messages[0].chat.id
-    saved_caption = caption_getter()
-    if not saved_caption:
+    append_caption = bool(caption_append_enabled_getter(chat_id))
+    saved_caption = caption_getter() if append_caption else ''
+    if append_caption and not saved_caption:
         print(f"[group-media-caption] skipped chat={chat_id}: no saved caption is configured", flush=True)
         try:
             bot.reply_to(messages[0], "ℹ️ No saved media caption is set yet. A configured bot admin must set one with /setmediacaption in a private chat.")
