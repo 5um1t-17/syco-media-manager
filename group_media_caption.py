@@ -185,6 +185,8 @@ def _rich_caption_html(message):
         caption = getattr(block, 'caption', None)
         if caption and getattr(caption, 'text', None):
             return rich_text_to_html(caption.text)
+        if getattr(block, 'type', None) == 'paragraph' and getattr(block, 'text', None):
+            return rich_text_to_html(block.text)
     return ''
 
 
@@ -215,9 +217,8 @@ def _rebuild_rich_media_block(block, caption_html=None):
                 for child in (getattr(block, 'blocks', []) or [])
             ]
             children = [child for child in children if child is not None]
-            caption = _rich_caption(caption_html or '')
             block_type = telebot.types.InputRichBlockCollage if kind == 'collage' else telebot.types.InputRichBlockSlideshow
-            return block_type(blocks=children, caption=caption)
+            return block_type(blocks=children)
         return None
     kind, file_id = media_item
     spoiler = bool(getattr(block, 'has_spoiler', False))
@@ -245,6 +246,9 @@ def _edit_rich_media_caption(chat_id, message_id, source_message, caption_html):
             continue
         if rebuilt is not None:
             blocks.append(rebuilt)
+    caption_block = _rich_caption_block(caption_html)
+    if caption_block is not None:
+        blocks.append(caption_block)
     blocks.extend(rich_button_blocks(_button_links_outside_caption(caption_html, links)))
     if not any(_rich_block_media(block) for block in _iter_rich_blocks(getattr(original, 'blocks', []) or [])):
         raise ValueError('Rich Message does not contain media that can be edited as a caption')
@@ -255,9 +259,10 @@ def _edit_rich_media_caption(chat_id, message_id, source_message, caption_html):
     )
 
 
-def _rich_caption(caption_html):
+def _rich_caption_block(caption_html):
+    """Render caption text as a regular message paragraph for white text styling."""
     rich_text = caption_rich_text(caption_html)
-    return telebot.types.RichBlockCaption(text=rich_text) if rich_text else None
+    return telebot.types.InputRichBlockParagraph(text=rich_text) if rich_text else None
 
 
 def _button_links_outside_caption(caption_html, links):
@@ -268,11 +273,10 @@ def _button_links_outside_caption(caption_html, links):
 
 def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True, use_cover=True):
     """Build a media block for Bot API Rich Messages."""
-    caption = _rich_caption(caption_html)
     spoiler = bool(spoiler_effect_getter(message.chat.id)) if use_spoiler else False
     if kind == 'photo':
         media = telebot.types.InputMediaPhoto(file_id, has_spoiler=spoiler)
-        return telebot.types.InputRichBlockPhoto(photo=media, caption=caption)
+        return telebot.types.InputRichBlockPhoto(photo=media)
     if kind == 'video':
         kwargs = {'has_spoiler': spoiler}
         if use_cover:
@@ -280,29 +284,32 @@ def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True,
             if cover_id:
                 kwargs['cover'] = cover_id
         return telebot.types.InputRichBlockVideo(
-            video=telebot.types.InputMediaVideo(file_id, **kwargs), caption=caption,
+            video=telebot.types.InputMediaVideo(file_id, **kwargs),
         )
     if kind == 'animation':
         return telebot.types.InputRichBlockAnimation(
-            animation=telebot.types.InputMediaAnimation(file_id, has_spoiler=spoiler), caption=caption,
+            animation=telebot.types.InputMediaAnimation(file_id, has_spoiler=spoiler),
         )
     if kind == 'document':
         return telebot.types.InputRichBlockDocument(
-            document=telebot.types.InputMediaDocument(file_id), caption=caption,
+            document=telebot.types.InputMediaDocument(file_id),
         )
     if kind == 'audio':
         return telebot.types.InputRichBlockAudio(
-            audio=telebot.types.InputMediaAudio(file_id), caption=caption,
+            audio=telebot.types.InputMediaAudio(file_id),
         )
     if kind == 'voice':
         return telebot.types.InputRichBlockVoiceNote(
-            voice_note=telebot.types.InputMediaVoiceNote(file_id), caption=caption,
+            voice_note=telebot.types.InputMediaVoiceNote(file_id),
         )
     raise ValueError(f"unsupported rich media kind: {kind}")
 
 
 def _send_rich_media(chat_id, message, kind, file_id, caption_html, links, protect_content=None, reply_to_source=True):
     blocks = [_rich_media_block(message, kind, file_id, caption_html)]
+    caption_block = _rich_caption_block(caption_html)
+    if caption_block is not None:
+        blocks.append(caption_block)
     blocks.extend(rich_button_blocks(_button_links_outside_caption(caption_html, links)))
     rich_message = telebot.types.InputRichMessage(blocks=blocks)
     kwargs = {
@@ -337,7 +344,6 @@ def _send_rich_album(chat_id, messages, caption_html, links, protect_content, sp
         ]
         collage = telebot.types.InputRichBlockCollage(
             blocks=media_blocks,
-            caption=_rich_caption(caption_html),
         )
         blocks = [collage]
     else:
@@ -348,6 +354,9 @@ def _send_rich_album(chat_id, messages, caption_html, links, protect_content, sp
             )
             for index, (item, kind, file_id) in enumerate(media_items)
         ]
+    caption_block = _rich_caption_block(caption_html)
+    if caption_block is not None:
+        blocks.append(caption_block)
     blocks.extend(rich_button_blocks(button_links))
     rich_message = telebot.types.InputRichMessage(blocks=blocks)
     kwargs = {'protect_content': protect_content}

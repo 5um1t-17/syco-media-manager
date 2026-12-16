@@ -32,16 +32,28 @@ class MediaLinksTests(unittest.TestCase):
     def rich_payload(self):
         return self.bot.send_rich_message.call_args.args[1].to_dict()
 
-    def rich_caption_buttons(self, payload, block_index=0):
-        caption = payload['blocks'][block_index]['caption']['text']
+    def rich_caption_buttons(self, payload, block_index=1):
+        block = payload['blocks'][block_index]
+        caption = block.get('caption', {}).get('text') or block.get('text', [])
         return [item['button'] for item in caption
                 if isinstance(item, dict) and item.get('type') == 'button']
+
+    def rich_caption_text(self, payload, block_index=1):
+        return payload['blocks'][block_index]['text']
+
+    def test_plain_caption_uses_regular_white_text_paragraph(self):
+        self.bot.send_rich_message.return_value = photo(20)
+        media._send_rich_media(-123, photo(10), 'photo', 'file-10', 'Plain caption', [])
+        payload = self.rich_payload()
+        self.assertNotIn('caption', payload['blocks'][0])
+        self.assertEqual(payload['blocks'][1], {'type': 'paragraph', 'text': ['Plain caption']})
 
     def test_single_photo_gets_rich_button_and_remaining_caption(self):
         self.bot.send_rich_message.return_value = photo(20)
         self.assertTrue(media._process_single_media_with_retries(-123, photo(10), media.caption_getter()))
         payload = self.rich_payload()
-        self.assertTrue(payload['blocks'][0]['caption']['text'][0].startswith('News'))
+        self.assertEqual(payload['blocks'][0]['type'], 'photo')
+        self.assertTrue(self.rich_caption_text(payload)[0].startswith('News'))
         button = self.rich_caption_buttons(payload)[0]
         self.assertEqual(button['url'], 'https://example.com')
         self.assertEqual(button['style'], 'success')
@@ -63,8 +75,8 @@ class MediaLinksTests(unittest.TestCase):
         caption = "<i>By:<a href='https://t.me/sxit4n'>Sxit4nn</a></i>"
         self.assertTrue(media._process_single_media_with_retries(-123, photo(10), caption))
         payload = self.rich_payload()
-        self.assertEqual(len(payload['blocks']), 1)
-        italic = payload['blocks'][0]['caption']['text'][0]
+        self.assertEqual(len(payload['blocks']), 2)
+        italic = self.rich_caption_text(payload)[0]
         self.assertEqual(italic['type'], 'italic')
         self.assertEqual(italic['text'][0], 'By:')
         button = italic['text'][1]['button']
@@ -76,8 +88,8 @@ class MediaLinksTests(unittest.TestCase):
         media._repost_group_media([photo(10, 'old-album'), photo(11, 'old-album')])
         payload = self.rich_payload()
         self.assertEqual(payload['blocks'][0]['type'], 'collage')
-        self.assertTrue(payload['blocks'][0]['caption']['text'][0].startswith('News'))
-        self.assertEqual(self.rich_caption_buttons(payload, 0)[0]['url'], 'https://example.com')
+        self.assertTrue(self.rich_caption_text(payload, 1)[0].startswith('News'))
+        self.assertEqual(self.rich_caption_buttons(payload, 1)[0]['url'], 'https://example.com')
         self.assertEqual(self.bot.delete_message.call_count, 2)
 
     def test_album_style_is_applied_inside_rich_message(self):
@@ -86,7 +98,7 @@ class MediaLinksTests(unittest.TestCase):
         media._repost_group_media([photo(10, 'old-album'), photo(11, 'old-album')])
         payload = self.rich_payload()
         self.assertEqual(payload['blocks'][0]['type'], 'collage')
-        button = self.rich_caption_buttons(payload, 0)[0]
+        button = self.rich_caption_buttons(payload, 1)[0]
         self.assertEqual(button['style'], 'danger')
         self.assertEqual(button['text'],
                          '\U0001d445\U0001d452\U0001d45d\U0001d45c\U0001d45f\U0001d461')
@@ -121,8 +133,8 @@ class MediaLinksTests(unittest.TestCase):
         self.bot.send_rich_message.return_value = photo(20)
         media._send_unprotected_copy(-123, source)
         payload = self.rich_payload()
-        self.assertTrue(payload['blocks'][0]['caption']['text'][0].startswith('News'))
-        buttons = payload['blocks'][1]['buttons']
+        self.assertTrue(self.rich_caption_text(payload)[0].startswith('News'))
+        buttons = payload['blocks'][2]['buttons']
         self.assertTrue(buttons[0]['text'].startswith('💬 '))
 
     def test_rich_message_caption_edit_keeps_media_and_uses_rich_buttons(self):
@@ -138,8 +150,8 @@ class MediaLinksTests(unittest.TestCase):
         )
         edited = self.bot.edit_message_text.call_args.kwargs['rich_message'].to_dict()
         self.assertEqual(edited['blocks'][0]['photo']['media'], 'file-10')
-        self.assertEqual(edited['blocks'][0]['caption']['text'][0], 'New\n')
-        self.assertEqual(self.rich_caption_buttons(edited)[0]['style'], 'danger')
+        self.assertEqual(edited['blocks'][1]['text'][0], 'New\n')
+        self.assertEqual(self.rich_caption_buttons(edited, 1)[0]['style'], 'danger')
 
     def test_rich_message_resend_keeps_its_link_buttons(self):
         source = SimpleNamespace(
@@ -159,7 +171,8 @@ class MediaLinksTests(unittest.TestCase):
         media._send_unprotected_copy(-123, source)
         payload = self.rich_payload()
         self.assertEqual(payload['blocks'][0]['photo']['media'], 'file-10')
-        buttons = payload['blocks'][1]['buttons']
+        self.assertTrue(self.rich_caption_text(payload)[0].startswith('News'))
+        buttons = payload['blocks'][2]['buttons']
         self.assertEqual(buttons[0]['style'], 'danger')
         self.assertEqual(buttons[0]['text'], '\U0001d436\U0001d462\U0001d460\U0001d461\U0001d45c\U0001d45a')
         self.assertEqual(buttons[-1]['url'], 'https://example.com')
