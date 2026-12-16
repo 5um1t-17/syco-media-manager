@@ -523,6 +523,12 @@ def _send_unprotected_copy(chat_id, source):
         album_links = album_record.get('links', []) if album_record else []
         links = _merge_links(links, _message_url_buttons(source), album_links, saved_links)
         if links:
+            if file_kind == 'video':
+                return _send_single_media_to_telegram(
+                    chat_id, source, file_kind, file_id, caption_html,
+                    use_spoiler=bool(getattr(source, 'has_media_spoiler', False)),
+                    links=links, protect_content=False, reply_to_source=False,
+                )
             return _send_rich_media(
                 chat_id, source, file_kind, file_id, raw_caption_html, links,
                 protect_content=False, reply_to_source=False,
@@ -1167,7 +1173,8 @@ def _has_pending_album_batches(chat_id):
 
 
 def _send_single_media_to_telegram(
-    chat_id, message, kind, file_id, caption_text, parse_mode='HTML', use_cover=True, use_spoiler=True, links=()
+    chat_id, message, kind, file_id, caption_text, parse_mode='HTML', use_cover=True, use_spoiler=True,
+    links=(), protect_content=None, reply_to_source=True,
 ):
     """Send one piece of media using its dedicated Bot API method with adaptive parameter fallbacks."""
     send_method = {
@@ -1181,9 +1188,10 @@ def _send_single_media_to_telegram(
     if not send_method:
         raise ValueError(f"unsupported media kind: {kind}")
 
-    kwargs = {
-        "protect_content": bool(protected_content_getter(chat_id)),
-    }
+    button_style = _next_button_style(chat_id) if kind == 'video' and links else None
+    if button_style:
+        _, links = _style_caption_links(caption_text, links, button_style)
+    kwargs = {"protect_content": bool(protected_content_getter(chat_id)) if protect_content is None else protect_content}
     if caption_text:
         kwargs['caption'] = caption_text
         if parse_mode:
@@ -1200,17 +1208,27 @@ def _send_single_media_to_telegram(
         if cover_file_id:
             kwargs['cover'] = cover_file_id
 
+    if kind == 'video':
+        video_info = getattr(message, 'video', None)
+        for attribute in ('duration', 'width', 'height'):
+            value = getattr(video_info, attribute, None)
+            if value is not None:
+                kwargs[attribute] = value
+
     thread_id = getattr(message, 'message_thread_id', None)
     if thread_id is not None:
         kwargs['message_thread_id'] = thread_id
 
-    replied_message = getattr(message, 'reply_to_message', None)
+    replied_message = getattr(message, 'reply_to_message', None) if reply_to_source else None
     if replied_message is not None:
         kwargs['reply_to_message_id'] = replied_message.message_id
         kwargs['allow_sending_without_reply'] = True
 
     _wait_for_group_repost_slot(chat_id)
-    return _send_with_flood_retry(chat_id, send_method, chat_id, file_id, **kwargs)
+    result = _send_with_flood_retry(chat_id, send_method, chat_id, file_id, **kwargs)
+    if button_style:
+        _remember_button_style(chat_id, button_style)
+    return result
 
 
 def _process_single_media_with_retries(chat_id, message, saved_caption):
@@ -1259,12 +1277,13 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
                 )
                 time.sleep(GROUP_REPOST_CAPTION_RETRY_DELAY)
 
-            if links:
+            if links and kind != 'video':
                 replacement = _send_rich_media(chat_id, message, kind, file_id, caption_html, links)
             else:
                 replacement = _send_single_media_to_telegram(
                     chat_id, message, kind, file_id, caption_to_send,
                     parse_mode=parse_mode, use_cover=use_cover, use_spoiler=use_spoiler,
+                    links=links,
                 )
             _keep_replacement_message(chat_id, replacement)
             last_error = None
@@ -1415,6 +1434,8 @@ def _repost_group_media(messages):
         media_items = []
         can_form_album = True
         kinds = set()
+        chunk_has_video = any(_get_group_media_file(item)[0] == 'video' for item in chunk)
+        standard_video_album_with_buttons = bool(chunk_idx == 0 and album_links and chunk_has_video)
 
         for item_idx, item in enumerate(chunk):
             kind, file_id = _get_group_media_file(item)
@@ -1427,7 +1448,9 @@ def _repost_group_media(messages):
             # ONLY the very first item (chunk_idx == 0 and item_idx == 0) receives the caption!
             # Applying caption to subsequent items causes Telegram to reject the entire media group.
             if chunk_idx == 0 and item_idx == 0:
-                item_caption = telegram_caption_html(album_caption)
+                item_caption = telegram_caption_html(
+                    album_display_caption if standard_video_album_with_buttons else album_caption
+                )
                 item_parse_mode = 'HTML'
             else:
                 item_caption = None
@@ -1442,6 +1465,9 @@ def _repost_group_media(messages):
                     caption=item_caption,
                     parse_mode=item_parse_mode,
                     has_spoiler=album_spoiler,
+                    duration=getattr(getattr(item, 'video', None), 'duration', None),
+                    width=getattr(getattr(item, 'video', None), 'width', None),
+                    height=getattr(getattr(item, 'video', None), 'height', None),
                 )
             elif kind == 'audio':
                 media = InputMediaAudio(file_id, caption=item_caption, parse_mode=item_parse_mode)
@@ -1465,7 +1491,7 @@ def _repost_group_media(messages):
             kwargs['reply_to_message_id'] = replied_message.message_id
             kwargs['allow_sending_without_reply'] = True
 
-        if chunk_idx == 0 and album_links:
+        if chunk_idx == 0 and album_links and not standard_video_album_with_buttons:
             try:
                 replacement = _send_rich_album(
                     chat_id, chunk, album_caption, album_links, album_protected, album_spoiler,
@@ -1521,6 +1547,21 @@ def _repost_group_media(messages):
                     media_items[0].parse_mode = None
 
         if album_sent and replacements:
+            if standard_video_album_with_buttons and replacements:
+                button_style = _next_button_style(chat_id)
+                _, styled_links = _style_caption_links('', album_links, button_style)
+                try:
+                    bot.edit_message_reply_markup(
+                        chat_id=chat_id,
+                        message_id=replacements[0].message_id,
+                        reply_markup=link_keyboard(styled_links),
+                    )
+                    _remember_button_style(chat_id, button_style)
+                except Exception as error:
+                    print(
+                        f"[group-media-caption] couldn't attach video album buttons chat={chat_id}: {error}",
+                        flush=True,
+                    )
             for index, replacement in enumerate(replacements):
                 _keep_replacement_message(chat_id, replacement, react=(index == 0))
             for message in chunk:

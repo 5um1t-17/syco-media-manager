@@ -14,6 +14,16 @@ def photo(message_id, group_id=None):
     )
 
 
+def video(message_id, group_id=None):
+    return SimpleNamespace(
+        message_id=message_id, media_group_id=group_id, caption=None, caption_entities=None,
+        video=SimpleNamespace(
+            file_id=f'video-{message_id}', duration=91, width=1920, height=1080,
+        ),
+        chat=SimpleNamespace(id=-123), message_thread_id=None, reply_to_message=None,
+    )
+
+
 class MediaLinksTests(unittest.TestCase):
     def setUp(self):
         with media._button_style_lock:
@@ -114,6 +124,39 @@ class MediaLinksTests(unittest.TestCase):
         self.assertEqual(sent_video['duration'], 91)
         self.assertEqual(sent_video['width'], 1920)
         self.assertEqual(sent_video['height'], 1080)
+
+    def test_linked_video_uses_standard_video_message_with_metadata(self):
+        self.bot.send_video.return_value = SimpleNamespace(message_id=20)
+        source = SimpleNamespace(
+            message_id=10,
+            media_group_id=None,
+            caption=None,
+            caption_entities=None,
+            message_thread_id=None,
+            reply_to_message=None,
+            video=SimpleNamespace(file_id='video-file', duration=91, width=1920, height=1080),
+            chat=SimpleNamespace(id=-123),
+        )
+
+        self.assertTrue(media._process_single_media_with_retries(-123, source, media.caption_getter()))
+
+        args, kwargs = self.bot.send_video.call_args
+        self.assertEqual(args[1], 'video-file')
+        self.assertEqual((kwargs['duration'], kwargs['width'], kwargs['height']), (91, 1920, 1080))
+        self.assertEqual(kwargs['reply_markup'].keyboard[0][0].style, 'success')
+        self.bot.send_rich_message.assert_not_called()
+
+    def test_linked_video_album_uses_standard_media_group_with_buttons(self):
+        self.bot.send_media_group.return_value = [
+            SimpleNamespace(message_id=30), SimpleNamespace(message_id=31),
+        ]
+        media._repost_group_media([video(10, 'video-album'), video(11, 'video-album')])
+
+        media_items = self.bot.send_media_group.call_args.args[1]
+        self.assertEqual((media_items[0].duration, media_items[0].width, media_items[0].height), (91, 1920, 1080))
+        markup = self.bot.edit_message_reply_markup.call_args.kwargs['reply_markup']
+        self.assertEqual(markup.keyboard[0][0].style, 'success')
+        self.bot.send_rich_message.assert_not_called()
 
     def test_italic_by_caption_keeps_button_inline_after_by(self):
         self.bot.send_rich_message.return_value = photo(20)
