@@ -42,6 +42,7 @@ _last_reaction_by_chat = {}
 _last_reaction_lock = Lock()
 _last_button_style_by_chat = {}
 _button_style_lock = RLock()
+BUTTON_STYLE_CYCLE = ('success', 'danger', 'primary')
 REACTION_EMOJIS = ('🔥', '⚡', '💋', '❤‍🔥')
 REACTION_INTERVAL_SECONDS = 1.1
 bot = None
@@ -167,16 +168,18 @@ def _merge_links(*groups):
 def _next_button_style(chat_id):
     with _button_style_lock:
         previous = _last_button_style_by_chat.get(chat_id)
-    if previous not in ('success', 'danger'):
+    if previous not in BUTTON_STYLE_CYCLE:
         try:
             previous = caption_button_style_getter(chat_id)
         except Exception as error:
             print(f"[caption-style] couldn't read previous button style chat={chat_id}: {error}", flush=True)
-        if previous not in ('success', 'danger'):
+        if previous not in BUTTON_STYLE_CYCLE:
             previous = None
         with _button_style_lock:
             previous = _last_button_style_by_chat.setdefault(chat_id, previous)
-    return 'danger' if previous == 'success' else 'success'
+    if previous not in BUTTON_STYLE_CYCLE:
+        return BUTTON_STYLE_CYCLE[0]
+    return BUTTON_STYLE_CYCLE[(BUTTON_STYLE_CYCLE.index(previous) + 1) % len(BUTTON_STYLE_CYCLE)]
 
 
 def _remember_button_style(chat_id, style):
@@ -261,7 +264,8 @@ def _rebuild_rich_media_block(block, caption_html=None):
         return None
     kind, file_id = media_item
     spoiler = bool(getattr(block, 'has_spoiler', False))
-    message = SimpleNamespace(chat=SimpleNamespace(id=0), video=None)
+    video_info = getattr(block, 'video', None) if kind == 'video' else None
+    message = SimpleNamespace(chat=SimpleNamespace(id=0), video=video_info)
     input_block = _rich_media_block(
         message, kind, file_id, caption_html or '', use_spoiler=spoiler, use_cover=False,
     )
@@ -310,7 +314,7 @@ def _button_links_outside_caption(caption_html, links):
     return [link for link in links if normalize_link(link).url not in inline_urls]
 
 
-def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True, use_cover=True):
+def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True, use_cover=True, video_info=None):
     """Build a media block for Bot API Rich Messages."""
     spoiler = bool(spoiler_effect_getter(message.chat.id)) if use_spoiler else False
     if kind == 'photo':
@@ -318,6 +322,11 @@ def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True,
         return telebot.types.InputRichBlockPhoto(photo=media)
     if kind == 'video':
         kwargs = {'has_spoiler': spoiler}
+        video_info = video_info or getattr(message, 'video', None)
+        for attribute in ('duration', 'width', 'height'):
+            value = getattr(video_info, attribute, None)
+            if value is not None:
+                kwargs[attribute] = value
         if use_cover:
             cover_id = _get_video_cover_file_id(message)
             if cover_id:

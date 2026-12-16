@@ -19,14 +19,14 @@ class CaptionLinksTests(unittest.TestCase):
                          ('', [('Contact', 'https://example.com', 'success')]))
 
     def test_explicit_colors_and_telegram_html(self):
-        caption = '<a href="https://example.com" style="success">Join</a>\n<a style="danger" href="https://example.org/?a=1&amp;b=2">Report</a>'
+        caption = '<a href="https://example.com" style="success">Join</a>\n<a style="danger" href="https://example.org/?a=1&amp;b=2">Report</a>\n<a href="https://example.net" style="primary">More</a>'
         display, links = split_caption_links(caption)
         self.assertEqual(display, '')
         keyboard = link_keyboard(links)
-        self.assertEqual([row[0].style for row in keyboard.keyboard], ['success', 'danger'])
+        self.assertEqual([row[0].style for row in keyboard.keyboard], ['success', 'danger', 'primary'])
         self.assertEqual(keyboard.to_dict()['inline_keyboard'][1][0]['style'], 'danger')
         self.assertEqual(telegram_caption_html(caption),
-                         '<a href="https://example.com">Join</a>\n<a href="https://example.org/?a=1&amp;b=2">Report</a>')
+                         '<a href="https://example.com">Join</a>\n<a href="https://example.org/?a=1&amp;b=2">Report</a>\n<a href="https://example.net">More</a>')
         rich_button = rich_button_blocks(links)[0].to_dict()['buttons'][1]
         self.assertEqual(rich_button, {
             'text': '\U0001d445\U0001d452\U0001d45d\U0001d45c\U0001d45f\U0001d461',

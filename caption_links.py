@@ -20,7 +20,7 @@ def normalize_link(link):
     """Accept both current links and older stored (label, URL) pairs."""
     label, url = link[:2]
     style = link[2] if len(link) > 2 else 'success'
-    return CaptionLink(label, url, style if style in ('success', 'danger') else 'success')
+    return CaptionLink(label, url, style if style in ('success', 'danger', 'primary') else 'success')
 
 
 def link_button(link):
@@ -226,7 +226,7 @@ class _ButtonStyleSetter(HTMLParser):
 def set_caption_button_style(caption_html, style):
     """Apply one button style to every convertible link in caption HTML."""
     source = caption_html or ''
-    if style not in ('success', 'danger'):
+    if style not in ('success', 'danger', 'primary'):
         return source
     parser = _ButtonStyleSetter(source, style)
     parser.feed(source)

@@ -76,19 +76,18 @@ class MediaLinksTests(unittest.TestCase):
         self.bot.send_rich_message.return_value = photo(20)
         caption = '<a href="https://example.com" style="danger">Contact</a>'
         links = media.split_caption_links(caption)[1]
+        observed_styles = []
         media._send_rich_media(-123, photo(10), 'photo', 'file-10', caption, links)
-        first_payload = self.bot.send_rich_message.call_args.args[1].to_dict()
-        first_style = self.rich_caption_buttons(first_payload)[0]['style']
+        observed_styles.append(self.rich_caption_buttons(self.rich_payload())[0]['style'])
+        for message_id in (11, 12, 13):
+            media._send_rich_media(-123, photo(message_id), 'photo', f'file-{message_id}', caption, links)
+            observed_styles.append(self.rich_caption_buttons(self.rich_payload())[0]['style'])
 
-        media._send_rich_media(-123, photo(11), 'photo', 'file-11', caption, links)
-        second_payload = self.bot.send_rich_message.call_args.args[1].to_dict()
-        second_style = self.rich_caption_buttons(second_payload)[0]['style']
-
-        self.assertEqual((first_style, second_style), ('success', 'danger'))
+        self.assertEqual(observed_styles, ['success', 'danger', 'primary', 'success'])
 
     def test_button_style_continues_from_saved_chat_state(self):
         self.bot.send_rich_message.return_value = photo(20)
-        style_getter = self.stack.enter_context(patch.object(media, 'caption_button_style_getter', return_value='success'))
+        style_getter = self.stack.enter_context(patch.object(media, 'caption_button_style_getter', return_value='danger'))
         style_setter = self.stack.enter_context(patch.object(media, 'caption_button_style_setter'))
         caption = '<a href="https://example.com">Contact</a>'
         links = media.split_caption_links(caption)[1]
@@ -96,9 +95,25 @@ class MediaLinksTests(unittest.TestCase):
         media._send_rich_media(-123, photo(10), 'photo', 'file-10', caption, links)
 
         payload = self.rich_payload()
-        self.assertEqual(self.rich_caption_buttons(payload)[0]['style'], 'danger')
+        self.assertEqual(self.rich_caption_buttons(payload)[0]['style'], 'primary')
         style_getter.assert_called_once_with(-123)
-        style_setter.assert_called_once_with(-123, 'danger')
+        style_setter.assert_called_once_with(-123, 'primary')
+
+    def test_rich_video_receives_source_duration_and_dimensions(self):
+        self.bot.send_rich_message.return_value = photo(20)
+        source = SimpleNamespace(
+            message_id=10,
+            media_group_id=None,
+            caption=None,
+            caption_entities=None,
+            video=SimpleNamespace(file_id='video-file', duration=91, width=1920, height=1080),
+            chat=SimpleNamespace(id=-123),
+        )
+        media._send_rich_media(-123, source, 'video', 'video-file', 'Caption', [])
+        sent_video = self.rich_payload()['blocks'][0]['video']
+        self.assertEqual(sent_video['duration'], 91)
+        self.assertEqual(sent_video['width'], 1920)
+        self.assertEqual(sent_video['height'], 1080)
 
     def test_italic_by_caption_keeps_button_inline_after_by(self):
         self.bot.send_rich_message.return_value = photo(20)
