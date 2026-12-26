@@ -5,6 +5,7 @@ import random
 import re
 import html
 import secrets
+from bisect import bisect_left
 from copy import copy
 from queue import Queue, Empty
 from types import SimpleNamespace
@@ -612,7 +613,10 @@ def _replace_saved_caption_suffix(original_caption, entities, saved_text, saved_
         clipped = copy(entity)
         clipped.length = min(length, prefix_boundary - offset)
         prefix_entities.append(clipped)
+    prefix_text, prefix_entities = _remove_linked_caption_lines(prefix_text, prefix_entities)
     prefix_html = _caption_as_html(prefix_text, prefix_entities or None)
+    if not prefix_html.strip():
+        return saved_caption_html
     separator = '' if prefix_text.endswith(('\n', '\r')) else '\n\n'
     return f"{prefix_html}{separator}{saved_caption_html}"
 
@@ -1004,8 +1008,82 @@ def _caption_as_html(caption, entities=None):
     """Escape existing caption text and retain its Telegram formatting entities."""
     return telebot.formatting.apply_html_entities(caption or '', entities or None)
 
+
+def _source_caption_has_link_or_username_line(message):
+    caption = getattr(message, 'caption', None) or ''
+    entities = getattr(message, 'caption_entities', None)
+    cleaned_caption, _ = _remove_linked_caption_lines(caption, entities)
+    return cleaned_caption != caption
+
+
+_CAPTION_LINK_OR_USERNAME = re.compile(
+    r'(?i)(?:https?://|www\.|(?:t\.me|telegram\.me)/)[^\s<>]+|'
+    r'(?<![\w@])(?:[A-Z0-9-]+\.)+[A-Z]{2,}(?:/[^\s<>]*)?|'
+    r'(?<![\w@])@[A-Za-z0-9_]{5,32}\b|[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}'
+)
+
+
+def _remove_linked_caption_lines(caption, entities=None):
+    """Remove source-caption lines that contain a URL or an @username."""
+    caption = caption or ''
+    if not caption:
+        return '', []
+
+    utf16_boundaries = [0]
+    for character in caption:
+        utf16_boundaries.append(utf16_boundaries[-1] + len(character.encode('utf-16-le')) // 2)
+    entity_ranges = []
+    for entity in entities or []:
+        start16 = getattr(entity, 'offset', 0)
+        end16 = start16 + getattr(entity, 'length', 0)
+        if getattr(entity, 'type', None) in ('url', 'text_link', 'email_address'):
+            start = max(0, bisect_left(utf16_boundaries, start16))
+            end = min(len(caption), bisect_left(utf16_boundaries, end16))
+            if start < end:
+                entity_ranges.append((start, end))
+
+    kept_ranges = []
+    cursor = 0
+    output_parts = []
+    output_length16 = 0
+    for line in caption.splitlines(keepends=True):
+        line_end = cursor + len(line)
+        content = line.rstrip('\r\n')
+        has_entity_link = any(start < cursor + len(content) and end > cursor for start, end in entity_ranges)
+        if not has_entity_link and not _CAPTION_LINK_OR_USERNAME.search(content):
+            output_parts.append(line)
+            kept_ranges.append((cursor, line_end, output_length16))
+            output_length16 += len(line.encode('utf-16-le')) // 2
+        cursor = line_end
+
+    if cursor < len(caption):
+        line = caption[cursor:]
+        if not _CAPTION_LINK_OR_USERNAME.search(line):
+            output_parts.append(line)
+            kept_ranges.append((cursor, len(caption), output_length16))
+
+    cleaned_entities = []
+    for entity in entities or []:
+        start16 = getattr(entity, 'offset', 0)
+        end16 = start16 + getattr(entity, 'length', 0)
+        start = max(0, bisect_left(utf16_boundaries, start16))
+        end = min(len(caption), bisect_left(utf16_boundaries, end16))
+        if start >= end:
+            continue
+        for range_start, range_end, output_offset16 in kept_ranges:
+            overlap_start = max(start, range_start)
+            overlap_end = min(end, range_end)
+            if overlap_start >= overlap_end:
+                continue
+            clipped = copy(entity)
+            clipped.offset = output_offset16 + (utf16_boundaries[overlap_start] - utf16_boundaries[range_start])
+            clipped.length = utf16_boundaries[overlap_end] - utf16_boundaries[overlap_start]
+            cleaned_entities.append(clipped)
+    return ''.join(output_parts), cleaned_entities
+
 def _append_saved_caption_html(original_caption, original_entities, saved_caption):
-    original_html = _caption_as_html(original_caption, original_entities)
+    clean_caption, clean_entities = _remove_linked_caption_lines(original_caption, original_entities)
+    original_html = _caption_as_html(clean_caption, clean_entities).rstrip()
     if not saved_caption:
         return original_html
     return f"{original_html}\n\n{saved_caption}" if original_html else saved_caption
@@ -1369,11 +1447,8 @@ def _repost_group_media(messages):
         return
 
     _, saved_links = split_caption_links(saved_caption)
-    source_has_links = any(
-        split_caption_links(_caption_as_html(getattr(msg, 'caption', None), getattr(msg, 'caption_entities', None)))[1]
-        for msg in messages
-    )
-    if _caption_already_present(messages, saved_caption) and not saved_links and not source_has_links:
+    source_has_removable_lines = any(_source_caption_has_link_or_username_line(msg) for msg in messages)
+    if _caption_already_present(messages, saved_caption) and not saved_links and not source_has_removable_lines:
         print(f"[group-media-caption] already present chat={chat_id} messages={len(messages)}; leaving source unchanged", flush=True)
         return
 

@@ -42,6 +42,8 @@ New videos every week
 
 Rich caption mode is enabled by default. Group admins can use `/rich off` to send standard Telegram media captions with clickable inline links, or `/rich on` to use Rich Messages. The setting is stored per group and applies to new reposts. Anonymous group admins can use the same commands.
 
+During reposts, the bot removes any full line from the incoming media caption that contains a URL, email address, or `@username`. Saved caption text is not affected.
+
 In Rich caption mode, the media keeps caption links inline at their original positions as compact Telegram Rich Message buttons. Button labels use italic letter forms. Button colors alternate by chat on each successful post that has buttons, cycling green `success` and red `danger`. The last color is saved in MongoDB, so the sequence continues after a restart. Multiple links in one post use the same color and stay in their original order. Telegram-formatted text links and `http`, `https`, or `tg://` anchor URLs are supported. Other links remain in the caption.
 
 ---
