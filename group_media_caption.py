@@ -474,6 +474,21 @@ def _sync_album_link_message(chat_id, media_group_id, target_id, links, thread_i
 
 def _edit_caption_with_links(chat_id, message_id, caption_html, media_group_id=None, thread_id=None, source_message=None):
     display, links = split_caption_links(caption_html)
+    if not rich_caption_mode_getter(chat_id):
+        try:
+            bot.edit_message_caption(
+                telegram_caption_html(caption_html),
+                chat_id=chat_id,
+                message_id=message_id,
+                parse_mode='HTML',
+                reply_markup=None,
+            )
+        except Exception as error:
+            if 'message is not modified' not in str(error).lower():
+                raise
+        if media_group_id:
+            _sync_album_link_message(chat_id, media_group_id, message_id, [], thread_id)
+        return
     if getattr(source_message, 'rich_message', None):
         _edit_rich_media_caption(chat_id, message_id, source_message, caption_html)
         return
@@ -783,7 +798,7 @@ def handle_custom_caption_command(message):
             old_pending = _custom_caption_pending.pop(pending_key, None) if pending_key else None
         if old_pending:
             _delete_message_now(chat.id, old_pending.get('prompt_message_id'))
-        saved_caption = caption_getter() or ''
+        saved_caption = (caption_getter() or '') if caption_append_enabled_getter(chat.id) else ''
         try:
             _edit_caption_with_links(
                 chat.id, target.message_id, saved_caption,
@@ -813,7 +828,7 @@ def handle_custom_caption_command(message):
     current_caption = getattr(target, 'caption', None) or ''
     if getattr(target, 'rich_message', None):
         current_caption = _caption_visible_text(_rich_caption_html(target))
-    saved_caption = caption_getter()
+    saved_caption = caption_getter() if caption_append_enabled_getter(chat.id) else ''
     saved_caption_text = _caption_visible_text(saved_caption)
     if saved_caption_text and current_caption.endswith(saved_caption_text):
         current_caption = current_caption[:-len(saved_caption_text)].rstrip()
@@ -826,7 +841,7 @@ def handle_custom_caption_command(message):
     prompt = bot.send_message(
         chat.id,
         "Current custom caption:\n\n" + current_display +
-        "\n\nSend the replacement caption. I’ll keep the saved caption below it and edit this media in place. Send /cancel to stop.",
+        "\n\nSend the replacement caption. I’ll keep the saved caption below it when caption addition is on, then edit this media in place. Send /cancel to stop.",
         parse_mode='HTML',
         message_thread_id=getattr(message, 'message_thread_id', None),
     )
@@ -876,7 +891,7 @@ def handle_custom_caption_input(message):
         return
 
     custom_html = _custom_caption_as_html(message)
-    saved_caption = caption_getter()
+    saved_caption = caption_getter() if caption_append_enabled_getter(message.chat.id) else ''
     full_caption = f"{custom_html}\n\n{saved_caption}" if saved_caption else custom_html
     if len(_caption_visible_text(full_caption)) > 1024:
         notice = bot.send_message(
