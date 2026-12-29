@@ -272,7 +272,7 @@ def _rebuild_rich_media_block(block, caption_html=None):
     video_info = getattr(block, 'video', None) if kind == 'video' else None
     message = SimpleNamespace(chat=SimpleNamespace(id=0), video=video_info)
     input_block = _rich_media_block(
-        message, kind, file_id, caption_html or '', use_spoiler=spoiler, use_cover=False,
+        message, kind, file_id, caption_html or '', use_spoiler=spoiler,
     )
     return input_block
 
@@ -401,7 +401,7 @@ def _send_rich_album(chat_id, messages, caption_html, links, protect_content, sp
     all_visual = all(kind in ('photo', 'video') for _, kind, _ in media_items)
     if all_visual:
         media_blocks = [
-            _rich_media_block(item, kind, file_id, use_spoiler=spoiler_enabled, use_cover=False)
+            _rich_media_block(item, kind, file_id, use_spoiler=spoiler_enabled)
             for item, kind, file_id in media_items
         ]
         collage = telebot.types.InputRichBlockCollage(
@@ -412,7 +412,7 @@ def _send_rich_album(chat_id, messages, caption_html, links, protect_content, sp
         blocks = [
             _rich_media_block(
                 item, kind, file_id, caption_html if index == 0 else '',
-                use_spoiler=spoiler_enabled, use_cover=False,
+                use_spoiler=spoiler_enabled,
             )
             for index, (item, kind, file_id) in enumerate(media_items)
         ]
@@ -989,17 +989,15 @@ def _get_group_media_file(message):
     return None, None
 
 def _get_video_cover_file_id(message):
-    """Return only a Bot API video cover that can be reused as a video cover."""
+    """Return a reusable cover or thumbnail file ID for a video."""
     video = getattr(message, 'video', None)
     if not video:
         return None
     covers = getattr(video, 'cover', None) or []
     if covers:
-        # Telegram's `cover` field is distinct from the legacy `thumbnail` field.
         return covers[-1].file_id
-    # Legacy thumbnails have Telegram's Thumbnail file type and cannot be used
-    # in the `cover` parameter, which expects a reusable Photo file.
-    return None
+    thumbnail = getattr(video, 'thumbnail', None)
+    return getattr(thumbnail, 'file_id', None) if thumbnail else None
 
 class _CaptionTextExtractor(HTMLParser):
     def __init__(self):
@@ -1551,12 +1549,13 @@ def _repost_group_media(messages):
             if kind == 'photo':
                 media = InputMediaPhoto(file_id, caption=item_caption, parse_mode=item_parse_mode, has_spoiler=album_spoiler)
             elif kind == 'video':
-                # Omit cover in albums to prevent cover-related 400 Bad Request errors across Telegram versions
+                cover_file_id = _get_video_cover_file_id(item)
                 media = InputMediaVideo(
                     file_id,
                     caption=item_caption,
                     parse_mode=item_parse_mode,
                     has_spoiler=album_spoiler,
+                    cover=cover_file_id,
                 )
             elif kind == 'audio':
                 media = InputMediaAudio(file_id, caption=item_caption, parse_mode=item_parse_mode)
