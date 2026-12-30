@@ -16,7 +16,7 @@ import telebot
 from telebot.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
 from caption_links import caption_rich_text, link_keyboard, normalize_link, rich_button_blocks, rich_text_to_html, set_caption_button_style, split_caption_links, telegram_caption_html
 
-GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 1.2
+GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 3.0
 GROUP_MEDIA_REPOST_SETTLE_SECONDS = 1.5
 GROUP_ADMIN_CACHE_SECONDS = 60
 GROUP_REPOST_MIN_INTERVAL_SECONDS = 3.1
@@ -1766,13 +1766,16 @@ def _queue_group_media_repost(messages):
         timer.start()
 
 
-def _flush_group_media_album(album_key):
+def _flush_group_media_album(album_key, generation=None):
     """
     Timer callback when an album batch finishes settling.
     Accurately verifies if it was a true album or a single media item.
     """
     with _group_media_album_lock:
-        batch = _group_media_album_batches.pop(album_key, None)
+        batch = _group_media_album_batches.get(album_key)
+        if not batch or (generation is not None and batch.get('generation') != generation):
+            return
+        _group_media_album_batches.pop(album_key, None)
     if not batch or not batch.get('messages'):
         return
 
@@ -1810,13 +1813,21 @@ def handle_configured_admin_group_media(message):
     # Message has media_group_id: accumulate with settle timer to collect true albums
     album_key = (message.chat.id, str(media_group_id))
     with _group_media_album_lock:
-        batch = _group_media_album_batches.setdefault(album_key, {"messages": [], "timer": None})
+        batch = _group_media_album_batches.setdefault(
+            album_key, {"messages": [], "timer": None, "generation": 0},
+        )
         if all(item.message_id != message.message_id for item in batch['messages']):
             batch['messages'].append(message)
+        batch['generation'] += 1
+        generation = batch['generation']
         old_timer = batch.get('timer')
         if old_timer:
             old_timer.cancel()
-        timer = Timer(GROUP_MEDIA_ALBUM_SETTLE_SECONDS, _flush_group_media_album, args=(album_key,))
+        timer = Timer(
+            GROUP_MEDIA_ALBUM_SETTLE_SECONDS,
+            _flush_group_media_album,
+            args=(album_key, generation),
+        )
         timer.daemon = True
         batch['timer'] = timer
         timer.start()
