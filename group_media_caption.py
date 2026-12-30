@@ -1443,7 +1443,7 @@ def _repost_group_media(messages):
     Always follows strictly the sequence sent by the admin (ascending message_id).
     Verifies every media item accurately: single items use dedicated send methods;
     albums use send_media_group with caption strictly on the first item only.
-    If an album fails, automatically falls back to single-media reposts so no media is lost.
+    Failed or unsupported album sends leave the original messages intact so an album is never split.
     """
     messages = sorted(messages, key=lambda item: item.message_id)
     if not messages:
@@ -1478,6 +1478,13 @@ def _repost_group_media(messages):
 
     # --- VERIFY: If exactly 1 message, it is strictly a single media ---
     if len(messages) == 1:
+        if getattr(messages[0], 'media_group_id', None):
+            print(
+                f"[group-media-caption] album chat={chat_id} settled with one item; "
+                "leaving source unchanged to avoid splitting an incomplete album",
+                flush=True,
+            )
+            return
         _process_single_media_with_retries(chat_id, messages[0], saved_caption)
         return
 
@@ -1515,14 +1522,21 @@ def _repost_group_media(messages):
             print(f"[group-media-caption] couldn't notify sender chat={chat_id}: {reply_err}", flush=True)
         return
 
-    # Telegram limits albums to max 10 items. Chunk messages into batches of max 10:
+    # Telegram limits albums to 10 items. Keep every chunk album-shaped and in
+    # source order, including when the source group contains more than 10 items.
     chunk_size = 10
     chunks = [messages[i:i + chunk_size] for i in range(0, len(messages), chunk_size)]
+    if len(messages) > 10 and len(chunks[-1]) == 1:
+        chunks[-1].insert(0, chunks[-2].pop())
 
     for chunk_idx, chunk in enumerate(chunks):
-        # If a chunk has only 1 item, process it directly as single media
+        # Source albums must never be reposted as individual messages.
         if len(chunk) == 1:
-            _process_single_media_with_retries(chat_id, chunk[0], saved_caption)
+            print(
+                f"[group-media-caption] refusing to split source album chat={chat_id}: "
+                "a Telegram album chunk must contain at least 2 items",
+                flush=True,
+            )
             continue
 
         media_items = []
@@ -1566,9 +1580,11 @@ def _repost_group_media(messages):
         # Telegram albums can only mix photos + videos; audio or documents cannot be mixed with photo/video
         incompatible_mix = ('audio' in kinds or 'document' in kinds or 'animation' in kinds) and len(kinds) > 1
         if not can_form_album or incompatible_mix or len(media_items) < 2:
-            print(f"[group-media-caption] chunk cannot form album kinds={kinds} chat={chat_id}; sending items individually", flush=True)
-            for item in chunk:
-                _process_single_media_with_retries(chat_id, item, saved_caption)
+            print(
+                f"[group-media-caption] chunk cannot form a Telegram album kinds={kinds} "
+                f"chat={chat_id}; leaving source album intact",
+                flush=True,
+            )
             continue
 
         kwargs = {'protect_content': album_protected}
@@ -1629,6 +1645,12 @@ def _repost_group_media(messages):
                     f"[group-media-caption] send_media_group attempt {attempt} failed chat={chat_id}: {e}",
                     flush=True,
                 )
+                if 'cover' in str(e).lower():
+                    # Older Bot API servers may reject video covers in albums.
+                    # Retry the full album without cover metadata before giving up.
+                    for media_item in media_items:
+                        if isinstance(media_item, InputMediaVideo):
+                            media_item.cover = None
                 if _is_html_entity_error(e) and media_items:
                     # Strip HTML on next attempt if HTML entities failed
                     media_items[0].caption = _strip_html_tags(media_items[0].caption)
@@ -1649,15 +1671,13 @@ def _repost_group_media(messages):
             print(f"[group-media-caption] reposted album chunk chat={chat_id} items={len(chunk)}", flush=True)
             continue
 
-        # If send_media_group failed after retries, FALL BACK to sending each item individually
-        # so no media is ever dropped and formatting errors are gracefully handled!
+        # Never split a source album into individual messages. Keeping the source
+        # intact lets an admin retry after the underlying API error is resolved.
         print(
             f"[group-media-caption] send_media_group failed for album chunk chat={chat_id} ({last_error}); "
-            f"falling back to individual single-media reposts",
+            "leaving the source album intact",
             flush=True,
         )
-        for item in chunk:
-            _process_single_media_with_retries(chat_id, item, saved_caption)
 
 
 def _drain_group_media_repost_queue(chat_id):
