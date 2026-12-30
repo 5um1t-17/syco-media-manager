@@ -18,16 +18,16 @@ import telebot
 from telebot.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
 from caption_links import caption_rich_text, link_keyboard, normalize_link, rich_button_blocks, rich_text_to_html, set_caption_button_style, split_caption_links, telegram_caption_html
 
-GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 3.0
+GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 8.0
 GROUP_MEDIA_REPOST_SETTLE_SECONDS = 1.5
 GROUP_ADMIN_CACHE_SECONDS = 60
 GROUP_REPOST_MIN_INTERVAL_SECONDS = 3.1
 GROUP_REPOST_MAX_FLOOD_RETRIES = 3
-GROUP_REPOST_UNIT_RETRIES = 3
 GROUP_REPOST_CAPTION_RETRIES = 3   # retries when captioning/sending a single media fails
 GROUP_REPOST_CAPTION_RETRY_DELAY = 2.0  # seconds to wait between caption retries
 
 _group_media_album_batches = {}
+_group_media_completed_albums = {}
 _group_media_album_lock = RLock()
 _group_media_repost_queues = {}
 _group_media_repost_queue_lock = RLock()
@@ -1786,21 +1786,16 @@ def _drain_group_media_repost_queue(chat_id):
                 return
             unit = state['ready_units'].pop(0)
 
-        # Process the unit completely (including retries) before taking the next unit.
-        # Unexpected transient errors must not silently discard a queued media unit.
-        for attempt in range(1, GROUP_REPOST_UNIT_RETRIES + 1):
-            try:
-                _repost_group_media(unit)
-                break
-            except Exception as error:
-                print(
-                    f"[group-media-caption] queued repost error chat={chat_id} "
-                    f"messages={','.join(str(item.message_id) for item in unit)} "
-                    f"attempt={attempt}/{GROUP_REPOST_UNIT_RETRIES}: {error}",
-                    flush=True,
-                )
-                if attempt < GROUP_REPOST_UNIT_RETRIES:
-                    time.sleep(min(attempt * 2, 5))
+        # Sending an album is not idempotent, so never retry the whole unit after
+        # an unexpected post-send error. The send path handles Telegram retries.
+        try:
+            _repost_group_media(unit)
+        except Exception as error:
+            print(
+                f"[group-media-caption] queued repost error chat={chat_id} "
+                f"messages={','.join(str(item.message_id) for item in unit)}: {error}",
+                flush=True,
+            )
 
 
 def _flush_group_media_repost_batch(chat_id):
@@ -1874,10 +1869,22 @@ def _flush_group_media_album(album_key, generation=None):
         if not batch or (generation is not None and batch.get('generation') != generation):
             return
         _group_media_album_batches.pop(album_key, None)
+        timer = batch.get('timer')
+        if timer:
+            timer.cancel()
+        messages = batch['messages']
+        previous = _group_media_completed_albums.get(album_key)
+        previous_ids = previous['message_ids'] if previous else set()
+        previous_count = previous['item_count'] if previous else 0
+        message_ids = previous_ids | {item.message_id for item in messages}
+        _group_media_completed_albums[album_key] = {
+            'message_ids': message_ids,
+            'item_count': min(10, previous_count + len(messages)),
+            'completed_at': time.monotonic(),
+        }
     if not batch or not batch.get('messages'):
         return
 
-    messages = batch['messages']
     # If only 1 message arrived with this media_group_id, verify it as a single media!
     if len(messages) == 1:
         print(
@@ -1910,7 +1917,30 @@ def handle_configured_admin_group_media(message):
 
     # Message has media_group_id: accumulate with settle timer to collect true albums
     album_key = (message.chat.id, str(media_group_id))
+    flush_full_album = False
     with _group_media_album_lock:
+        now = time.monotonic()
+        expired = [
+            key for key, value in _group_media_completed_albums.items()
+            if now - value['completed_at'] > 3600
+        ]
+        for key in expired:
+            _group_media_completed_albums.pop(key, None)
+        completed = _group_media_completed_albums.get(album_key)
+        if completed and message.message_id in completed['message_ids']:
+            print(
+                f"[group-media-caption] ignored duplicate album update chat={message.chat.id} "
+                f"album={media_group_id} message={message.message_id}",
+                flush=True,
+            )
+            return
+        if completed and completed['item_count'] >= 10:
+            print(
+                f"[group-media-caption] ignored late update for completed 10-item album "
+                f"chat={message.chat.id} album={media_group_id} message={message.message_id}",
+                flush=True,
+            )
+            return
         batch = _group_media_album_batches.setdefault(
             album_key, {"messages": [], "timer": None, "generation": 0},
         )
@@ -1918,6 +1948,7 @@ def handle_configured_admin_group_media(message):
             batch['messages'].append(message)
         batch['generation'] += 1
         generation = batch['generation']
+        flush_full_album = len(batch['messages']) >= 10
         old_timer = batch.get('timer')
         if old_timer:
             old_timer.cancel()
@@ -1930,10 +1961,13 @@ def handle_configured_admin_group_media(message):
         batch['timer'] = timer
         timer.start()
 
+    if flush_full_album:
+        _flush_group_media_album(album_key, generation)
+
     # Also extend the chat's repost batch timer so single and album media stay in sync
     with _group_media_repost_queue_lock:
         state = _group_media_repost_queues.get(message.chat.id)
-        if state and state.get('timer'):
+        if state and state.get('timer') and not flush_full_album:
             state['timer'].cancel()
             timer = Timer(GROUP_MEDIA_REPOST_SETTLE_SECONDS + GROUP_MEDIA_ALBUM_SETTLE_SECONDS, _flush_group_media_repost_batch, args=(message.chat.id,))
             timer.daemon = True
