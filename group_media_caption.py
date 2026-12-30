@@ -4,7 +4,9 @@ import time
 import random
 import re
 import html
+import json
 import secrets
+from io import BytesIO
 from bisect import bisect_left
 from copy import copy
 from queue import Queue, Empty
@@ -319,7 +321,52 @@ def _button_links_outside_caption(caption_html, links):
     return [link for link in links if normalize_link(link).url not in inline_urls]
 
 
-def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True, use_cover=True, video_info=None):
+def _send_rich_message_with_files(chat_id, rich_message, files, **kwargs):
+    """Send a Rich Message with multipart files referenced by attach:// URLs."""
+    payload = {'chat_id': chat_id, 'rich_message': rich_message.to_json()}
+    for key in ('protect_content', 'message_thread_id', 'disable_notification'):
+        if kwargs.get(key) is not None:
+            payload[key] = kwargs[key]
+    reply_parameters = kwargs.get('reply_parameters')
+    if reply_parameters is not None:
+        payload['reply_parameters'] = reply_parameters.to_json()
+    request_files = dict(files)
+    for upload in request_files.values():
+        upload.file.seek(0)
+    result = telebot.apihelper._make_request(
+        bot.token, 'sendRichMessage', method='post', params=payload, files=request_files,
+    )
+    return telebot.types.Message.de_json(result)
+
+
+def _send_media_group_with_cover_uploads(chat_id, media, **kwargs):
+    """Send an album with multipart-uploaded video covers."""
+    files = {}
+    media_payload = []
+    for index, item in enumerate(media):
+        item_payload = item.to_dict()
+        cover = getattr(item, 'cover', None)
+        if isinstance(cover, telebot.types.InputFile):
+            attachment_name = f'video_cover_{index}'
+            cover.file.seek(0)
+            files[attachment_name] = cover
+            item_payload['cover'] = f'attach://{attachment_name}'
+        media_payload.append(item_payload)
+
+    payload = {'chat_id': chat_id, 'media': json.dumps(media_payload)}
+    for key in ('protect_content', 'message_thread_id', 'disable_notification'):
+        if kwargs.get(key) is not None:
+            payload[key] = kwargs[key]
+    reply_parameters = kwargs.get('reply_parameters')
+    if reply_parameters is not None:
+        payload['reply_parameters'] = reply_parameters.to_json()
+    result = telebot.apihelper._make_request(
+        bot.token, 'sendMediaGroup', method='post', params=payload, files=files,
+    )
+    return [telebot.types.Message.de_json(item) for item in result]
+
+
+def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True, use_cover=True, video_info=None, file_attachments=None):
     """Build a media block for Bot API Rich Messages."""
     spoiler = bool(spoiler_effect_getter(message.chat.id)) if use_spoiler else False
     if kind == 'photo':
@@ -333,9 +380,14 @@ def _rich_media_block(message, kind, file_id, caption_html='', use_spoiler=True,
             if value is not None:
                 kwargs[attribute] = value
         if use_cover:
-            cover_id = _get_video_cover_file_id(message)
-            if cover_id:
-                kwargs['cover'] = cover_id
+            cover = _get_video_cover(message)
+            if isinstance(cover, telebot.types.InputFile):
+                if file_attachments is not None:
+                    attachment_name = f'rich_video_cover_{len(file_attachments)}'
+                    file_attachments[attachment_name] = cover
+                    kwargs['cover'] = f'attach://{attachment_name}'
+            elif cover:
+                kwargs['cover'] = cover
         return telebot.types.InputRichBlockVideo(
             video=telebot.types.InputMediaVideo(file_id, **kwargs),
         )
@@ -362,7 +414,8 @@ def _send_rich_media(chat_id, message, kind, file_id, caption_html, links, prote
     button_style = _next_button_style(chat_id) if links else None
     if button_style:
         caption_html, links = _style_caption_links(caption_html, links, button_style)
-    blocks = [_rich_media_block(message, kind, file_id, caption_html)]
+    file_attachments = {}
+    blocks = [_rich_media_block(message, kind, file_id, caption_html, file_attachments=file_attachments)]
     caption_block = _rich_caption_block(caption_html)
     if caption_block is not None:
         blocks.append(caption_block)
@@ -380,7 +433,12 @@ def _send_rich_media(chat_id, message, kind, file_id, caption_html, links, prote
             message_id=replied_message.message_id, allow_sending_without_reply=True,
         )
     _wait_for_group_repost_slot(chat_id)
-    result = _send_with_flood_retry(chat_id, bot.send_rich_message, chat_id, rich_message, **kwargs)
+    sender = bot.send_rich_message
+    if file_attachments:
+        sender = lambda target_chat, payload, **send_kwargs: _send_rich_message_with_files(
+            target_chat, payload, file_attachments, **send_kwargs,
+        )
+    result = _send_with_flood_retry(chat_id, sender, chat_id, rich_message, **kwargs)
     if button_style:
         _remember_button_style(chat_id, button_style)
     return result
@@ -391,6 +449,7 @@ def _send_rich_album(chat_id, messages, caption_html, links, protect_content, sp
     if button_style:
         caption_html, links = _style_caption_links(caption_html, links, button_style)
     button_links = _button_links_outside_caption(caption_html, links)
+    file_attachments = {}
     media_items = []
     for index, message in enumerate(messages):
         kind, file_id = _get_group_media_file(message)
@@ -401,7 +460,7 @@ def _send_rich_album(chat_id, messages, caption_html, links, protect_content, sp
     all_visual = all(kind in ('photo', 'video') for _, kind, _ in media_items)
     if all_visual:
         media_blocks = [
-            _rich_media_block(item, kind, file_id, use_spoiler=spoiler_enabled)
+            _rich_media_block(item, kind, file_id, use_spoiler=spoiler_enabled, file_attachments=file_attachments)
             for item, kind, file_id in media_items
         ]
         collage = telebot.types.InputRichBlockCollage(
@@ -412,7 +471,7 @@ def _send_rich_album(chat_id, messages, caption_html, links, protect_content, sp
         blocks = [
             _rich_media_block(
                 item, kind, file_id, caption_html if index == 0 else '',
-                use_spoiler=spoiler_enabled,
+                use_spoiler=spoiler_enabled, file_attachments=file_attachments,
             )
             for index, (item, kind, file_id) in enumerate(media_items)
         ]
@@ -431,7 +490,12 @@ def _send_rich_album(chat_id, messages, caption_html, links, protect_content, sp
             message_id=replied_message.message_id, allow_sending_without_reply=True,
         )
     _wait_for_group_repost_slot(chat_id)
-    result = _send_with_flood_retry(chat_id, bot.send_rich_message, chat_id, rich_message, **kwargs)
+    sender = bot.send_rich_message
+    if file_attachments:
+        sender = lambda target_chat, payload, **send_kwargs: _send_rich_message_with_files(
+            target_chat, payload, file_attachments, **send_kwargs,
+        )
+    result = _send_with_flood_retry(chat_id, sender, chat_id, rich_message, **kwargs)
     if button_style:
         _remember_button_style(chat_id, button_style)
     return result
@@ -556,9 +620,9 @@ def _send_unprotected_copy(chat_id, source):
             return bot.send_photo(chat_id, file_id, **kwargs)
         if file_kind == 'video':
             kwargs['has_spoiler'] = bool(getattr(source, 'has_media_spoiler', False))
-            cover_id = _get_video_cover_file_id(source)
-            if cover_id:
-                kwargs['cover'] = cover_id
+            cover = _get_video_cover(source)
+            if cover:
+                kwargs['cover'] = cover
             return bot.send_video(chat_id, file_id, **kwargs)
         if file_kind == 'animation':
             kwargs['has_spoiler'] = bool(getattr(source, 'has_media_spoiler', False))
@@ -988,8 +1052,8 @@ def _get_group_media_file(message):
             return kind, media.file_id
     return None, None
 
-def _get_video_cover_file_id(message):
-    """Return a reusable cover or thumbnail file ID for a video."""
+def _get_video_cover(message):
+    """Return a reusable cover ID or uploadable copy of a legacy thumbnail."""
     video = getattr(message, 'video', None)
     if not video:
         return None
@@ -997,7 +1061,19 @@ def _get_video_cover_file_id(message):
     if covers:
         return covers[-1].file_id
     thumbnail = getattr(video, 'thumbnail', None)
-    return getattr(thumbnail, 'file_id', None) if thumbnail else None
+    thumbnail_id = getattr(thumbnail, 'file_id', None) if thumbnail else None
+    if not thumbnail_id:
+        return None
+    try:
+        file_info = bot.get_file(thumbnail_id)
+        thumbnail_bytes = bot.download_file(file_info.file_path)
+        return telebot.types.InputFile(BytesIO(thumbnail_bytes), file_name='video-cover.jpg')
+    except Exception as error:
+        print(
+            f"[group-media-caption] couldn't prepare source video thumbnail as cover: {error}",
+            flush=True,
+        )
+        return None
 
 class _CaptionTextExtractor(HTMLParser):
     def __init__(self):
@@ -1293,9 +1369,9 @@ def _send_single_media_to_telegram(
         kwargs['has_spoiler'] = True
 
     if kind == 'video' and use_cover:
-        cover_file_id = _get_video_cover_file_id(message)
-        if cover_file_id:
-            kwargs['cover'] = cover_file_id
+        cover = _get_video_cover(message)
+        if cover:
+            kwargs['cover'] = cover
 
     if kind == 'video':
         video_info = getattr(message, 'video', None)
@@ -1314,7 +1390,13 @@ def _send_single_media_to_telegram(
         kwargs['allow_sending_without_reply'] = True
 
     _wait_for_group_repost_slot(chat_id)
-    return _send_with_flood_retry(chat_id, send_method, chat_id, file_id, **kwargs)
+    sender = send_method
+    cover = kwargs.get('cover')
+    if isinstance(cover, telebot.types.InputFile):
+        def sender(*args, **send_kwargs):
+            cover.file.seek(0)
+            return send_method(*args, **send_kwargs)
+    return _send_with_flood_retry(chat_id, sender, chat_id, file_id, **kwargs)
 
 
 def _process_single_media_with_retries(chat_id, message, saved_caption):
@@ -1402,8 +1484,8 @@ def _process_single_media_with_retries(chat_id, message, saved_caption):
                 print(f"[group-media-caption] HTML parse failed; falling back to plain text for message={message.message_id}", flush=True)
                 caption_to_send = _strip_html_tags(caption_to_send)
                 parse_mode = None
-            if "cover" in err_str or kind == 'video':
-                # If Telegram rejected the video cover file_id, drop cover parameter
+            if "cover" in err_str:
+                # If Telegram rejected the video cover, drop it on the next attempt.
                 use_cover = False
             if "spoiler" in err_str:
                 # If spoiler caused an error, drop spoiler
@@ -1563,13 +1645,13 @@ def _repost_group_media(messages):
             if kind == 'photo':
                 media = InputMediaPhoto(file_id, caption=item_caption, parse_mode=item_parse_mode, has_spoiler=album_spoiler)
             elif kind == 'video':
-                cover_file_id = _get_video_cover_file_id(item)
+                cover = _get_video_cover(item)
                 media = InputMediaVideo(
                     file_id,
                     caption=item_caption,
                     parse_mode=item_parse_mode,
                     has_spoiler=album_spoiler,
-                    cover=cover_file_id,
+                    cover=cover,
                 )
             elif kind == 'audio':
                 media = InputMediaAudio(file_id, caption=item_caption, parse_mode=item_parse_mode)
@@ -1633,8 +1715,14 @@ def _repost_group_media(messages):
                     )
                     time.sleep(GROUP_REPOST_CAPTION_RETRY_DELAY)
                 _wait_for_group_repost_slot(chat_id)
+                send_album = bot.send_media_group
+                if any(
+                    isinstance(getattr(media_item, 'cover', None), telebot.types.InputFile)
+                    for media_item in media_items
+                ):
+                    send_album = _send_media_group_with_cover_uploads
                 replacements = _send_with_flood_retry(
-                    chat_id, bot.send_media_group, chat_id, media_items, **kwargs
+                    chat_id, send_album, chat_id, media_items, **kwargs
                 )
                 album_sent = True
                 last_error = None
