@@ -23,6 +23,7 @@ GROUP_MEDIA_REPOST_SETTLE_SECONDS = 1.5
 GROUP_ADMIN_CACHE_SECONDS = 60
 GROUP_REPOST_MIN_INTERVAL_SECONDS = 3.1
 GROUP_REPOST_MAX_FLOOD_RETRIES = 3
+GROUP_REPOST_UNIT_RETRIES = 3
 GROUP_REPOST_CAPTION_RETRIES = 3   # retries when captioning/sending a single media fails
 GROUP_REPOST_CAPTION_RETRY_DELAY = 2.0  # seconds to wait between caption retries
 
@@ -1785,12 +1786,21 @@ def _drain_group_media_repost_queue(chat_id):
                 return
             unit = state['ready_units'].pop(0)
 
-        # Process the unit completely (including any retries) before taking the next unit.
-        # This guarantees strict FIFO sequence and pauses other messages while retrying.
-        try:
-            _repost_group_media(unit)
-        except Exception as e:
-            print(f"[group-media-caption] queued repost unexpected error chat={chat_id}: {e}", flush=True)
+        # Process the unit completely (including retries) before taking the next unit.
+        # Unexpected transient errors must not silently discard a queued media unit.
+        for attempt in range(1, GROUP_REPOST_UNIT_RETRIES + 1):
+            try:
+                _repost_group_media(unit)
+                break
+            except Exception as error:
+                print(
+                    f"[group-media-caption] queued repost error chat={chat_id} "
+                    f"messages={','.join(str(item.message_id) for item in unit)} "
+                    f"attempt={attempt}/{GROUP_REPOST_UNIT_RETRIES}: {error}",
+                    flush=True,
+                )
+                if attempt < GROUP_REPOST_UNIT_RETRIES:
+                    time.sleep(min(attempt * 2, 5))
 
 
 def _flush_group_media_repost_batch(chat_id):
