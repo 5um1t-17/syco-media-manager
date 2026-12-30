@@ -18,7 +18,7 @@ import telebot
 from telebot.types import InputMediaPhoto, InputMediaVideo, InputMediaAudio, InputMediaDocument
 from caption_links import caption_rich_text, link_keyboard, normalize_link, rich_button_blocks, rich_text_to_html, set_caption_button_style, split_caption_links, telegram_caption_html
 
-GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 8.0
+GROUP_MEDIA_ALBUM_SETTLE_SECONDS = 15.0
 GROUP_MEDIA_REPOST_SETTLE_SECONDS = 1.5
 GROUP_ADMIN_CACHE_SECONDS = 60
 GROUP_REPOST_MIN_INTERVAL_SECONDS = 3.1
